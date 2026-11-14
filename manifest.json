@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Future Crypto Market Nav",
+  "version": "1.1.0",
+  "description": "Right sidebar to go previous/next on future.news and Polymarket crypto markets.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Open market nav sidebar",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": ["sidePanel", "tabs"]
+}

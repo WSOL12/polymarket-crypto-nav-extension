@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Market Nav</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header>
+      <p class="eyebrow">Crypto market nav</p>
+      <h1>Future / Polymarket</h1>
+    </header>
+
+    <section class="status" id="status">
+      <p class="hint" id="hint">Open a crypto up/down market tab.</p>
+      <p class="title" id="title" hidden></p>
+      <p class="range" id="range" hidden></p>
+      <p class="site" id="site" hidden></p>
+    </section>
+
+    <section class="actions">
+      <button type="button" class="btn prev" id="prev" disabled>← Previous market</button>
+      <button type="button" class="btn live" id="live" disabled>Go to Live</button>
+      <button type="button" class="btn next" id="next" disabled>Next market →</button>
+    </section>
+
+    <p class="footer">Click the extension icon anytime to reopen this sidebar.</p>
+    <script src="market.js"></script>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>
