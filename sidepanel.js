@@ -54,7 +54,7 @@ async function refresh() {
   const info = parseMarketUrl(tab.url);
   if (!info) {
     setUnavailable(
-      "Open a crypto up/down event on future.news or polymarket.com, then click the buttons."
+      "Open a crypto up/down event on future.news, polymarket.com, or predict.fun, then click the buttons."
     );
     return;
   }

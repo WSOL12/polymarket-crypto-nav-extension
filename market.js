@@ -7,7 +7,7 @@ const INTERVALS = {
   "24h": 86400,
 };
 
-const SHORT_RE = /^([a-z0-9]+)-updown-(5m|15m|4h)-(\d+)(?:\/.*)?$/i;
+const SHORT_RE = /^([a-z0-9]+)-updown-(5m|15m|1h|4h|1d|24h)-(\d+)(?:\/.*)?$/i;
 const LONG_RE = /^([a-z0-9]+)-up-or-down-(1h|1d|24h)-(\d+)(?:\/.*)?$/i;
 
 function parseMarketUrl(href) {
@@ -19,10 +19,19 @@ function parseMarketUrl(href) {
   }
 
   const host = url.hostname.replace(/^www\./, "");
-  if (host !== "future.news" && host !== "polymarket.com") return null;
+  if (
+    host !== "future.news" &&
+    host !== "polymarket.com" &&
+    host !== "predict.fun"
+  ) {
+    return null;
+  }
 
   const parts = url.pathname.split("/").filter(Boolean);
-  const eventIdx = parts.findIndex((p) => p.toLowerCase() === "event");
+  const eventIdx = parts.findIndex((p) => {
+    const segment = p.toLowerCase();
+    return segment === "event" || segment === "market";
+  });
   if (eventIdx === -1 || !parts[eventIdx + 1]) return null;
 
   const slug = parts[eventIdx + 1];

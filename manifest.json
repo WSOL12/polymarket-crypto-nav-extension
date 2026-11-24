@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Future Crypto Market Nav",
-  "version": "1.1.0",
-  "description": "Right sidebar to go previous/next on future.news and Polymarket crypto markets.",
+  "version": "1.2.0",
+  "description": "Right sidebar to go previous/next on future.news, Polymarket, and predict.fun crypto markets.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
