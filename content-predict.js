@@ -61,6 +61,12 @@
     applyEnabledState();
   }
 
+  function isPredictUpdownMarketPage() {
+    const parts = location.pathname.split("/").filter(Boolean);
+    if (parts[0]?.toLowerCase() !== "market" || !parts[1]) return false;
+    return /^[a-z0-9]+-updown-(5m|15m|1h|4h|1d|24h)(?:-\d+)?$/i.test(parts[1]);
+  }
+
   function marketKey() {
     return location.pathname;
   }
@@ -226,7 +232,20 @@
     bodyEl.hidden = !on;
   }
 
+  function teardownPanel() {
+    if (root && root.parentElement) root.remove();
+    root = null;
+    svg = null;
+    wrapEl = null;
+    chartLayout = null;
+    hideHover();
+  }
+
   function ensurePanel() {
+    if (!isPredictUpdownMarketPage()) {
+      teardownPanel();
+      return false;
+    }
     const target = findInsertTarget();
     if (!target) return false;
 
@@ -780,16 +799,17 @@
     followLive = true;
     viewSpanMs = 60000;
     dragState = null;
-    if (root && root.parentElement) root.remove();
-    root = null;
-    svg = null;
-    wrapEl = null;
+    teardownPanel();
     scheduleInject();
   }
 
   function scheduleInject() {
     if (injectTimer) clearTimeout(injectTimer);
     injectTimer = setTimeout(() => {
+      if (!isPredictUpdownMarketPage()) {
+        teardownPanel();
+        return;
+      }
       ensurePanel();
       tick();
     }, 120);

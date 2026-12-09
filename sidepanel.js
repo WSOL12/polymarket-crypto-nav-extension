@@ -12,10 +12,32 @@ const CHART_ENABLED_KEY = "fcnUpdownChartEnabled";
 let activeTabId = null;
 let activeUrl = "";
 let chartEnabled = true;
+let chartToggleAvailable = false;
+
+function isPredictUpdownMarket(href) {
+  try {
+    const url = new URL(href);
+    const host = url.hostname.replace(/^www\./, "");
+    if (host !== "predict.fun") return false;
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts[0]?.toLowerCase() !== "market" || !parts[1]) return false;
+    return /^[a-z0-9]+-updown-(5m|15m|1h|4h|1d|24h)(?:-\d+)?$/i.test(parts[1]);
+  } catch {
+    return false;
+  }
+}
 
 function renderChartToggle() {
+  chartToggleBtn.disabled = !chartToggleAvailable;
+  chartToggleBtn.setAttribute(
+    "aria-pressed",
+    chartToggleAvailable && chartEnabled ? "true" : "false"
+  );
+  if (!chartToggleAvailable) {
+    chartToggleBtn.textContent = "Chart: unavailable";
+    return;
+  }
   chartToggleBtn.textContent = chartEnabled ? "Chart: On" : "Chart: Off";
-  chartToggleBtn.setAttribute("aria-pressed", chartEnabled ? "true" : "false");
 }
 
 async function loadChartToggle() {
@@ -25,6 +47,7 @@ async function loadChartToggle() {
 }
 
 async function setChartEnabled(on) {
+  if (!chartToggleAvailable) return;
   chartEnabled = on;
   renderChartToggle();
   await chrome.storage.local.set({ [CHART_ENABLED_KEY]: on });
@@ -35,11 +58,12 @@ async function setChartEnabled(on) {
       enabled: on,
     });
   } catch {
-    // Content script only exists on predict.fun tabs.
+    // Content script only exists on predict.fun market tabs.
   }
 }
 
 chartToggleBtn.addEventListener("click", () => {
+  if (!chartToggleAvailable) return;
   setChartEnabled(!chartEnabled);
 });
 
@@ -54,7 +78,7 @@ async function getActiveTab() {
   return tab || null;
 }
 
-function setUnavailable(message) {
+function setUnavailable(message, options = {}) {
   hintEl.hidden = false;
   hintEl.textContent = message;
   titleEl.hidden = true;
@@ -63,6 +87,8 @@ function setUnavailable(message) {
   prevBtn.disabled = true;
   nextBtn.disabled = true;
   liveBtn.disabled = true;
+  chartToggleAvailable = !!options.chartOk;
+  renderChartToggle();
 }
 
 function setAvailable(info) {
@@ -77,6 +103,8 @@ function setAvailable(info) {
   prevBtn.disabled = false;
   nextBtn.disabled = false;
   liveBtn.disabled = false;
+  chartToggleAvailable = info.host === "predict.fun";
+  renderChartToggle();
 }
 
 async function refresh() {
@@ -93,8 +121,12 @@ async function refresh() {
 
   const info = parseMarketUrl(tab.url);
   if (!info) {
+    const chartOk = isPredictUpdownMarket(tab.url);
     setUnavailable(
-      "Open a crypto up/down event on future.news, polymarket.com, or predict.fun, then click the buttons."
+      chartOk
+        ? "Open a timed up/down window (with epoch in the URL) to use Previous / Live / Next."
+        : "Open a crypto up/down event on future.news, polymarket.com, or predict.fun, then click the buttons.",
+      { chartOk }
     );
     return;
   }
