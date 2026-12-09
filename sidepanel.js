@@ -5,9 +5,49 @@ const siteEl = document.getElementById("site");
 const prevBtn = document.getElementById("prev");
 const nextBtn = document.getElementById("next");
 const liveBtn = document.getElementById("live");
+const chartToggleBtn = document.getElementById("chartToggle");
+
+const CHART_ENABLED_KEY = "fcnUpdownChartEnabled";
 
 let activeTabId = null;
 let activeUrl = "";
+let chartEnabled = true;
+
+function renderChartToggle() {
+  chartToggleBtn.textContent = chartEnabled ? "Chart: On" : "Chart: Off";
+  chartToggleBtn.setAttribute("aria-pressed", chartEnabled ? "true" : "false");
+}
+
+async function loadChartToggle() {
+  const stored = await chrome.storage.local.get(CHART_ENABLED_KEY);
+  chartEnabled = stored[CHART_ENABLED_KEY] !== false;
+  renderChartToggle();
+}
+
+async function setChartEnabled(on) {
+  chartEnabled = on;
+  renderChartToggle();
+  await chrome.storage.local.set({ [CHART_ENABLED_KEY]: on });
+  if (!activeTabId) return;
+  try {
+    await chrome.tabs.sendMessage(activeTabId, {
+      type: "fcn-set-chart-enabled",
+      enabled: on,
+    });
+  } catch {
+    // Content script only exists on predict.fun tabs.
+  }
+}
+
+chartToggleBtn.addEventListener("click", () => {
+  setChartEnabled(!chartEnabled);
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes[CHART_ENABLED_KEY]) return;
+  chartEnabled = changes[CHART_ENABLED_KEY].newValue !== false;
+  renderChartToggle();
+});
 
 async function getActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -84,5 +124,6 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
+loadChartToggle();
 refresh();
 setInterval(refresh, 1500);

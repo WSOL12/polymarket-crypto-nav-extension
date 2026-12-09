@@ -1,0 +1,206 @@
+#fcn-updown-chart {
+  --fcn-bg: #12151b;
+  --fcn-line: rgba(255, 255, 255, 0.08);
+  --fcn-text: #f3f5f7;
+  --fcn-muted: #9aa3ad;
+  --fcn-up: #3dd68c;
+  --fcn-down: #f07178;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 8px 0 0;
+  padding: 12px 14px 10px;
+  border: 1px solid var(--fcn-line);
+  border-bottom-width: 3px;
+  border-radius: 16px;
+  background: var(--fcn-bg);
+  color: var(--fcn-text);
+  font: 13px/1.35 "Segoe UI", system-ui, sans-serif;
+}
+
+#fcn-updown-chart.fcn-off {
+  padding-bottom: 12px;
+}
+
+#fcn-updown-chart *,
+#fcn-updown-chart *::before,
+#fcn-updown-chart *::after {
+  box-sizing: border-box;
+}
+
+#fcn-updown-chart .fcn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 0;
+}
+
+#fcn-updown-chart:not(.fcn-off) .fcn-head {
+  margin-bottom: 8px;
+}
+
+#fcn-updown-chart .fcn-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+#fcn-updown-chart .fcn-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+#fcn-updown-chart .fcn-title span {
+  color: var(--fcn-muted);
+  font-weight: 500;
+  margin-left: 6px;
+}
+
+#fcn-updown-chart .fcn-toggle {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  padding: 4px 12px;
+  min-width: 52px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fcn-text);
+  font: 700 12px/1 "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+}
+
+#fcn-updown-chart .fcn-toggle[aria-pressed="true"] {
+  background: var(--fcn-up);
+  border-color: transparent;
+  color: #062416;
+}
+
+#fcn-updown-chart .fcn-toggle[aria-pressed="false"] {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--fcn-muted);
+}
+
+#fcn-updown-chart .fcn-odds {
+  display: flex;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+#fcn-updown-chart .fcn-up {
+  color: var(--fcn-up);
+}
+
+#fcn-updown-chart .fcn-down {
+  color: var(--fcn-down);
+}
+
+#fcn-updown-chart .fcn-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 220px;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+#fcn-updown-chart .fcn-canvas-wrap.fcn-dragging {
+  cursor: grabbing;
+}
+
+#fcn-updown-chart svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+#fcn-updown-chart .fcn-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--fcn-muted);
+  font-size: 11px;
+}
+
+#fcn-updown-chart .fcn-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#fcn-updown-chart .fcn-reset {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  padding: 3px 10px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fcn-muted);
+  font: 700 11px/1 "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+}
+
+#fcn-updown-chart .fcn-reset.fcn-active {
+  background: rgba(61, 214, 140, 0.18);
+  border-color: rgba(61, 214, 140, 0.45);
+  color: var(--fcn-up);
+}
+
+#fcn-updown-chart .fcn-hover {
+  position: absolute;
+  z-index: 3;
+  min-width: 108px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  background: rgba(12, 16, 22, 0.92);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+
+#fcn-updown-chart .fcn-hover[hidden] {
+  display: none;
+}
+
+#fcn-updown-chart .fcn-hover-time {
+  margin-bottom: 4px;
+  color: var(--fcn-muted);
+  font-size: 11px;
+}
+
+#fcn-updown-chart .fcn-hover-up,
+#fcn-updown-chart .fcn-hover-down {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+#fcn-updown-chart .fcn-hover-up {
+  color: var(--fcn-up);
+}
+
+#fcn-updown-chart .fcn-hover-down {
+  color: var(--fcn-down);
+}
+
+#fcn-updown-chart .fcn-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fcn-muted);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+#fcn-updown-chart .fcn-empty[hidden] {
+  display: none;
+}
