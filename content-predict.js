@@ -1,13 +1,43 @@
 (() => {
   const ROOT_ID = "fcn-updown-chart";
   const STORAGE_KEY = "fcnUpdownChartEnabled";
-  const MAX_POINTS = 1200;
+  const MAX_POINTS = 1800;
   const SAMPLE_MS = 200;
   const MIN_SPAN_MS = 5000;
   const MAX_SPAN_MS = 30 * 60 * 1000;
+  const INTERVALS = {
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+    "24h": 86400,
+  };
+  const HISTORY_RETRY_MS = 8000;
+  const PAD_L = 34;
+  const PAD_R = 12;
+  const UP_COLOR = "#26b5a6";
+  const DOWN_COLOR = "#f0643f";
+  const HISTORY_EMPTY_RETRY_MS = 5 * 60 * 1000;
+  const SPARSE_RETRY_MS = 8000;
+  const SPARSE_MAX_RETRIES = 10;
+
+  // A resolved market sometimes only returns a few coarse points right after
+  // it ends; the dense 1s series shows up a bit later. Keep retrying.
+  function sparseRetryDue(meta) {
+    return (
+      !!meta?.sparse &&
+      (meta.source === "history" || meta.source === "cache") &&
+      (meta.retries || 0) < SPARSE_MAX_RETRIES &&
+      Date.now() - (meta.loadedAt || 0) > SPARSE_RETRY_MS
+    );
+  }
   const histories = new Map();
+  const historyMeta = new Map();
 
   let root = null;
+  let bridgeReady = false;
+  let historyLoadPromise = null;
   let svg = null;
   let upPath = null;
   let downPath = null;
@@ -40,6 +70,33 @@
   let hoverDownDot = null;
   let chartLayout = null;
 
+  // ---- BTC (underlying) price overlay ----
+  const BTC_STORAGE_KEY = "fcnUpdownBtcEnabled";
+  const BTC_POLL_MS = 1000;
+  const BTC_MAX_POINTS = 8000;
+  const BTC_RETRY_MS = 10000;
+  const BTC_COLOR = "#f7a531";
+  const btcStates = new Map();
+  let btcEnabled = true;
+  let btcPath = null;
+  let btcDot = null;
+  let btcTargetLine = null;
+  let btcLabelsEl = null;
+  let btcHeadEl = null;
+  let btcToggleBtn = null;
+  let hoverBtcDot = null;
+  let lastBtcPollAt = 0;
+  let btcPollInFlight = false;
+
+  // ---- Overlay mode: draw Up/Down on Predict's own price chart ----
+  const OVERLAY_STORAGE_KEY = "fcnUpdownOverlayMode";
+  let overlayMode = false;
+  let overlayBtn = null;
+  let latestAxes = null;
+  let lastGoodAxes = null;
+  let overlaySvg = null;
+  let overlayKickAt = 0;
+
   function isEnabled() {
     return enabled;
   }
@@ -61,6 +118,508 @@
     applyEnabledState();
   }
 
+  async function loadBtcEnabled() {
+    try {
+      const stored = await chrome.storage.local.get(BTC_STORAGE_KEY);
+      btcEnabled = stored[BTC_STORAGE_KEY] !== false;
+    } catch {
+      btcEnabled = true;
+    }
+    applyBtcState();
+  }
+
+  async function loadOverlayMode() {
+    try {
+      const stored = await chrome.storage.local.get(OVERLAY_STORAGE_KEY);
+      overlayMode = stored[OVERLAY_STORAGE_KEY] === true;
+    } catch {
+      overlayMode = false;
+    }
+    applyEnabledState();
+  }
+
+  function setOverlayMode(on) {
+    overlayMode = !!on;
+    chrome.storage.local.set({ [OVERLAY_STORAGE_KEY]: overlayMode });
+    applyEnabledState();
+    if (overlayMode) {
+      kickPredictRedraw();
+      drawOverlay();
+    } else {
+      removeOverlay();
+      drawChart();
+    }
+  }
+
+  // Predict only redraws its canvas on data/resize/hover; nudge it so the
+  // axis hook sees the labels if we haven't captured them yet.
+  function kickPredictRedraw() {
+    if (Date.now() - overlayKickAt < 3000) return;
+    overlayKickAt = Date.now();
+    window.dispatchEvent(new Event("resize"));
+    const canvas = Array.from(document.querySelectorAll("canvas"))
+      .filter((c) => c.clientWidth >= 200 && c.clientHeight >= 120)
+      .sort(
+        (a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight
+      )[0];
+    if (!canvas) return;
+    const r = canvas.getBoundingClientRect();
+    const opts = {
+      clientX: r.left + r.width / 2,
+      clientY: r.top + r.height / 2,
+      bubbles: true,
+    };
+    try {
+      canvas.dispatchEvent(new PointerEvent("pointermove", opts));
+      canvas.dispatchEvent(new MouseEvent("mousemove", opts));
+      setTimeout(() => {
+        canvas.dispatchEvent(new PointerEvent("pointerleave", { bubbles: true }));
+        canvas.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
+        canvas.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+      }, 60);
+    } catch {
+      // ignore
+    }
+  }
+
+  function removeOverlay() {
+    if (overlaySvg && overlaySvg.parentElement) overlaySvg.remove();
+    overlaySvg = null;
+  }
+
+  function onAxesMessage(event) {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.source !== "fcn-canvas-axes") return;
+    latestAxes = { ...data, at: Date.now() };
+    if (!overlayLayout() && lastGoodAxes) latestAxes = lastGoodAxes;
+    else lastGoodAxes = latestAxes;
+    if (overlayMode && isEnabled()) drawOverlay();
+  }
+
+  function parseClockNear(text, refMs) {
+    const m = String(text).match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s?([AP]M)?$/i);
+    if (!m) return null;
+    let h = Number(m[1]);
+    const min = Number(m[2]);
+    const sec = Number(m[3] || 0);
+    const ap = (m[4] || "").toUpperCase();
+    if (ap === "PM" && h < 12) h += 12;
+    if (ap === "AM" && h === 12) h = 0;
+    const base = new Date(refMs);
+    base.setHours(h, min, sec, 0);
+    let best = base.getTime();
+    for (const dayShift of [-1, 1]) {
+      const alt = best + dayShift * 86400000;
+      if (Math.abs(alt - refMs) < Math.abs(best - refMs)) best = alt;
+    }
+    return best;
+  }
+
+  function modeOf(values) {
+    const counts = new Map();
+    let best = null;
+    let bestN = 0;
+    for (const v of values) {
+      const n = (counts.get(v) || 0) + 1;
+      counts.set(v, n);
+      if (n > bestN) {
+        best = v;
+        bestN = n;
+      }
+    }
+    return best;
+  }
+
+  function overlayLayout() {
+    if (!latestAxes) return null;
+    const canvas = document.querySelector(
+      `canvas[data-fcn-canvas-id="${latestAxes.canvasId}"]`
+    );
+    if (!canvas || !canvas.isConnected) return null;
+
+    const windowInfo = parseMarketWindow();
+    const refMs = windowInfo?.from
+      ? ((windowInfo.from + windowInfo.to) / 2) * 1000
+      : Date.now();
+    // Axis labels share one baseline; hover/crosshair labels don't.
+    const timeY = modeOf(latestAxes.times.map((tk) => Math.round(tk.y)));
+    const ticks = latestAxes.times
+      .filter((tk) => Math.abs(Math.round(tk.y) - timeY) <= 2)
+      .map((tk) => ({ x: tk.x, t: parseClockNear(tk.text, refMs) }))
+      .filter((tk) => tk.t != null)
+      .sort((a, b) => a.x - b.x);
+    if (ticks.length < 2) return null;
+    const a = ticks[0];
+    const b = ticks[ticks.length - 1];
+    if (b.t === a.t || b.x === a.x) return null;
+    const pxPerMs = (b.x - a.x) / (b.t - a.t);
+
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    // Real price-axis labels are all anchored at the same x; the hover price
+    // tag Predict draws near the cursor is not, so drop it.
+    const candidates = (latestAxes.prices || []).filter(
+      (p) => p.left > w * 0.6
+    );
+    const axisX = modeOf(candidates.map((p) => Math.round(p.ax ?? p.left)));
+    const axisPrices = candidates.filter(
+      (p) =>
+        Math.abs(Math.round(p.ax ?? p.left) - axisX) <= 2 &&
+        (p.align == null || p.align === "right" || p.align === "end") &&
+        p.y >= 0 &&
+        p.y <= h
+    );
+    let top = h * 0.06;
+    let bottom = h * 0.9;
+    let right = w - 60;
+    if (axisPrices.length >= 2) {
+      const ys = axisPrices.map((p) => p.y);
+      top = Math.min(...ys);
+      bottom = Math.max(...ys);
+      right = Math.min(...axisPrices.map((p) => p.left)) - 6;
+    }
+    // Predict's head dot = right-most small circle inside the plot.
+    let headX = null;
+    for (const d of latestAxes.dots || []) {
+      if (d.x <= right + 4 && d.y >= top - 20 && d.y <= bottom + 20) {
+        if (headX == null || d.x > headX) headX = d.x;
+      }
+    }
+    return {
+      canvas,
+      w,
+      h,
+      top,
+      bottom,
+      right,
+      headX,
+      xAt: (t) => a.x + (t - a.t) * pxPerMs,
+      tAt: (x) => a.t + (x - a.x) / pxPerMs,
+    };
+  }
+
+  function drawOverlay() {
+    if (!overlayMode || !isEnabled()) {
+      removeOverlay();
+      return;
+    }
+    const layout = overlayLayout();
+    if (!layout) {
+      removeOverlay();
+      kickPredictRedraw();
+      return;
+    }
+    const { canvas, w, h, top, bottom, right, xAt, tAt, headX } = layout;
+    const host = canvas.parentElement;
+    if (!host) return;
+    if (getComputedStyle(host).position === "static") {
+      host.style.position = "relative";
+    }
+
+    if (!overlaySvg || overlaySvg.parentElement !== host) {
+      removeOverlay();
+      const NS = "http://www.w3.org/2000/svg";
+      overlaySvg = document.createElementNS(NS, "svg");
+      overlaySvg.setAttribute("class", "fcn-overlay");
+      overlaySvg.innerHTML = `
+        <defs><clipPath id="fcn-ov-clip"><rect id="fcn-ov-clip-rect"></rect></clipPath></defs>
+        <line id="fcn-ov-mid" stroke="rgba(255,255,255,0.10)" stroke-width="1" stroke-dasharray="2 4"></line>
+        <g clip-path="url(#fcn-ov-clip)">
+          <path id="fcn-ov-down" fill="none" stroke="${DOWN_COLOR}" stroke-width="1.3" stroke-opacity="0.9" stroke-linejoin="round" stroke-linecap="round"></path>
+          <path id="fcn-ov-up" fill="none" stroke="${UP_COLOR}" stroke-width="1.3" stroke-opacity="0.9" stroke-linejoin="round" stroke-linecap="round"></path>
+        </g>
+        <circle id="fcn-ov-up-dot" r="2.5" fill="${UP_COLOR}" cx="-10" cy="-10"></circle>
+        <circle id="fcn-ov-down-dot" r="2.5" fill="${DOWN_COLOR}" cx="-10" cy="-10"></circle>
+        <g id="fcn-ov-labels"></g>
+      `;
+      host.appendChild(overlaySvg);
+    }
+
+    overlaySvg.style.left = `${canvas.offsetLeft}px`;
+    overlaySvg.style.top = `${canvas.offsetTop}px`;
+    overlaySvg.style.width = `${w}px`;
+    overlaySvg.style.height = `${h}px`;
+    overlaySvg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+
+    const clip = overlaySvg.querySelector("#fcn-ov-clip-rect");
+    clip.setAttribute("x", "0");
+    clip.setAttribute("y", String(top - 3));
+    clip.setAttribute("width", String(Math.max(0, right)));
+    clip.setAttribute("height", String(bottom - top + 6));
+
+    const yAt = (v) =>
+      top + (bottom - top) * (1 - Math.max(0, Math.min(100, Number(v))) / 100);
+    const mid = overlaySvg.querySelector("#fcn-ov-mid");
+    mid.setAttribute("x1", "0");
+    mid.setAttribute("x2", String(right));
+    mid.setAttribute("y1", String(yAt(50)));
+    mid.setAttribute("y2", String(yAt(50)));
+
+    const fullHistory = getHistory();
+    // End the Up/Down lines where Predict's price line ends, so all heads
+    // line up (Predict's feed runs a few seconds behind wall-clock time).
+    const liveNow = isMarketLive(parseMarketWindow());
+    const cutT =
+      liveNow && headX != null && headX > right * 0.5
+        ? tAt(headX)
+        : Infinity;
+    const history = fullHistory.filter((p) => p.t <= cutT);
+    if (
+      Number.isFinite(cutT) &&
+      history.length &&
+      fullHistory.length > history.length
+    ) {
+      const at = sampleAtTime(fullHistory, cutT);
+      if (at) history.push({ t: cutT, up: at.up, down: at.down });
+    }
+    const build = (key) => {
+      const parts = [];
+      for (let i = 0; i < history.length; i += 1) {
+        const p = history[i];
+        const v = p[key];
+        if (v == null || Number.isNaN(Number(v))) continue;
+        const x = xAt(p.t);
+        const nx = history[i + 1] ? xAt(history[i + 1].t) : x;
+        if (nx < -20) continue;
+        parts.push(`${parts.length ? "L" : "M"}${x.toFixed(1)} ${yAt(v).toFixed(1)}`);
+        if (x > right + 20) break;
+      }
+      return parts.join(" ");
+    };
+    overlaySvg.querySelector("#fcn-ov-up").setAttribute("d", build("up"));
+    overlaySvg.querySelector("#fcn-ov-down").setAttribute("d", build("down"));
+
+    const labels = overlaySvg.querySelector("#fcn-ov-labels");
+    labels.innerHTML = "";
+    const addText = (x, y, text, fill, anchor) =>
+      svgText(labels, x, y, text, { fill, size: 9.5, anchor, weight: "600" });
+    const sx = right - 3;
+    addText(sx, yAt(100) + 10, "100¢", "rgba(154,163,173,0.55)", "end");
+    addText(sx, yAt(50) - 3, "50¢", "rgba(154,163,173,0.55)", "end");
+    addText(sx, yAt(0) - 3, "0¢", "rgba(154,163,173,0.55)", "end");
+
+    const upDot = overlaySvg.querySelector("#fcn-ov-up-dot");
+    const downDot = overlaySvg.querySelector("#fcn-ov-down-dot");
+    const head = history[history.length - 1];
+    const hx = head ? xAt(head.t) : -10;
+    if (head && hx >= 0 && hx <= right + 1) {
+      const uy = yAt(head.up);
+      const dy = yAt(head.down);
+      upDot.setAttribute("cx", String(hx));
+      upDot.setAttribute("cy", String(uy));
+      downDot.setAttribute("cx", String(hx));
+      downDot.setAttribute("cy", String(dy));
+      const lx = Math.min(hx + 6, right - 2);
+      const anchor = hx + 40 > right ? "end" : "start";
+      const ox = anchor === "end" ? hx - 6 : lx;
+      // keep the two labels from overlapping
+      let uly = uy + 3.5;
+      let dly = dy + 3.5;
+      if (Math.abs(uly - dly) < 11) {
+        if (uly <= dly) { uly -= 5; dly += 5; } else { uly += 5; dly -= 5; }
+      }
+      addText(ox, uly, `UP ${Number(head.up).toFixed(0)}¢`, UP_COLOR, anchor);
+      addText(ox, dly, `DOWN ${Number(head.down).toFixed(0)}¢`, DOWN_COLOR, anchor);
+    } else {
+      upDot.setAttribute("cx", "-10");
+      downDot.setAttribute("cx", "-10");
+    }
+  }
+
+  function applyBtcState() {
+    if (btcToggleBtn) {
+      btcToggleBtn.setAttribute("aria-pressed", btcEnabled ? "true" : "false");
+    }
+    if (btcHeadEl) btcHeadEl.hidden = !btcEnabled;
+  }
+
+  function getBtcState() {
+    const key = marketKey();
+    if (!btcStates.has(key)) {
+      btcStates.set(key, {
+        points: [],
+        target: null,
+        status: "idle",
+        failedAt: 0,
+        targetTriedAt: 0,
+      });
+    }
+    return btcStates.get(key);
+  }
+
+  function binanceRequest(path) {
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage({ type: "fcn-binance", path }, (response) => {
+          if (chrome.runtime.lastError || !response) {
+            reject(
+              new Error(chrome.runtime.lastError?.message || "binance failed")
+            );
+            return;
+          }
+          if (response.ok) resolve(response.result);
+          else reject(new Error(response.error || "binance error"));
+        });
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
+
+  function btcSymbol(windowInfo) {
+    return `${(windowInfo?.asset || "btc").toUpperCase()}USDT`;
+  }
+
+  function pushBtcPoint(state, t, p) {
+    if (!Number.isFinite(p) || p <= 0) return;
+    const pts = state.points;
+    const last = pts[pts.length - 1];
+    if (last && t <= last.t) {
+      if (last.t - t < 500) last.p = p;
+      return;
+    }
+    pts.push({ t, p });
+    if (pts.length > BTC_MAX_POINTS) pts.splice(0, pts.length - BTC_MAX_POINTS);
+  }
+
+  async function loadBtcHistory(windowInfo, state) {
+    const symbol = btcSymbol(windowInfo);
+    const now = Date.now();
+    let startMs;
+    let endMs;
+    if (windowInfo?.from) {
+      startMs = windowInfo.from * 1000;
+      endMs = Math.min(windowInfo.to * 1000 + 2000, now);
+    } else {
+      startMs = now - 5 * 60 * 1000;
+      endMs = now;
+    }
+    if (endMs <= startMs) return;
+    const spanMs = endMs - startMs;
+    const interval = spanMs <= 2 * 3600 * 1000 ? "1s" : "1m";
+    const stepMs = interval === "1s" ? 1000 : 60000;
+
+    const loaded = [];
+    let cursor = startMs;
+    for (let page = 0; page < 10 && cursor < endMs; page += 1) {
+      const rows = await binanceRequest(
+        `/api/v3/klines?symbol=${symbol}&interval=${interval}&startTime=${cursor}&endTime=${endMs}&limit=1000`
+      );
+      if (!Array.isArray(rows) || !rows.length) break;
+      for (const row of rows) {
+        const openT = Number(row[0]);
+        if (
+          windowInfo?.from &&
+          state.target == null &&
+          openT <= windowInfo.from * 1000 &&
+          openT + stepMs > windowInfo.from * 1000
+        ) {
+          state.target = Number(row[1]);
+        }
+        loaded.push({ t: openT + stepMs, p: Number(row[4]) });
+      }
+      cursor = Number(rows[rows.length - 1][0]) + stepMs;
+      if (rows.length < 1000) break;
+    }
+
+    const lastLoadedT = loaded.length ? loaded[loaded.length - 1].t : 0;
+    const liveTail = state.points.filter((pt) => pt.t > lastLoadedT);
+    state.points = loaded.concat(liveTail).slice(-BTC_MAX_POINTS);
+  }
+
+  async function fetchBtcTarget(windowInfo, state) {
+    const fromMs = windowInfo.from * 1000;
+    const rows = await binanceRequest(
+      `/api/v3/klines?symbol=${btcSymbol(windowInfo)}&interval=1s&startTime=${fromMs}&limit=1`
+    );
+    if (Array.isArray(rows) && rows.length && Number(rows[0][0]) === fromMs) {
+      state.target = Number(rows[0][1]);
+    }
+  }
+
+  async function pollBtcLive(windowInfo, state) {
+    const json = await binanceRequest(
+      `/api/v3/ticker/price?symbol=${btcSymbol(windowInfo)}`
+    );
+    pushBtcPoint(state, Date.now(), Number(json?.price));
+  }
+
+  function updateBtc(windowInfo, live) {
+    if (!btcEnabled) return;
+    const state = getBtcState();
+    const now = Date.now();
+
+    if (
+      state.status === "idle" ||
+      (state.status === "failed" && now - state.failedAt > BTC_RETRY_MS)
+    ) {
+      state.status = "loading";
+      loadBtcHistory(windowInfo, state)
+        .then(() => {
+          state.status = "ready";
+          drawChart();
+        })
+        .catch(() => {
+          state.status = "failed";
+          state.failedAt = Date.now();
+        });
+    }
+
+    if (
+      live &&
+      windowInfo?.from &&
+      state.target == null &&
+      now >= windowInfo.from * 1000 + 2000 &&
+      now - state.targetTriedAt > 3000
+    ) {
+      state.targetTriedAt = now;
+      fetchBtcTarget(windowInfo, state).catch(() => {});
+    }
+
+    if (live && !btcPollInFlight && now - lastBtcPollAt >= BTC_POLL_MS) {
+      lastBtcPollAt = now;
+      btcPollInFlight = true;
+      pollBtcLive(windowInfo, state)
+        .catch(() => {})
+        .finally(() => {
+          btcPollInFlight = false;
+        });
+    }
+  }
+
+  function btcSampleAt(timeMs) {
+    const pts = getBtcState().points;
+    if (!pts.length) return null;
+    let lo = 0;
+    let hi = pts.length - 1;
+    if (timeMs <= pts[0].t) return pts[0];
+    if (timeMs >= pts[hi].t) return pts[hi];
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (pts[mid].t <= timeMs) lo = mid;
+      else hi = mid;
+    }
+    return timeMs - pts[lo].t <= pts[hi].t - timeMs ? pts[lo] : pts[hi];
+  }
+
+  function fmtUsd(v, digits) {
+    const d = digits ?? (v >= 1000 ? 0 : v >= 1 ? 2 : 4);
+    return `$${Number(v).toLocaleString(undefined, {
+      minimumFractionDigits: d,
+      maximumFractionDigits: d,
+    })}`;
+  }
+
+  function fmtDelta(v) {
+    const sign = v >= 0 ? "+" : "−";
+    const abs = Math.abs(v);
+    return `${sign}$${abs.toLocaleString(undefined, {
+      minimumFractionDigits: abs >= 100 ? 0 : 2,
+      maximumFractionDigits: abs >= 100 ? 0 : 2,
+    })}`;
+  }
+
   function isPredictUpdownMarketPage() {
     const parts = location.pathname.split("/").filter(Boolean);
     if (parts[0]?.toLowerCase() !== "market" || !parts[1]) return false;
@@ -75,6 +634,615 @@
     const key = marketKey();
     if (!histories.has(key)) histories.set(key, []);
     return histories.get(key);
+  }
+
+  function parseMarketWindow() {
+    const parts = location.pathname.split("/").filter(Boolean);
+    if (parts[0]?.toLowerCase() !== "market" || !parts[1]) return null;
+    const match = parts[1].match(
+      /^([a-z0-9]+)-updown-(5m|15m|1h|4h|1d|24h)(?:-(\d+))?$/i
+    );
+    if (!match) return null;
+    const interval = match[2].toLowerCase();
+    const seconds = INTERVALS[interval];
+    if (!seconds) return null;
+    const slug = parts[1];
+    if (!match[3]) {
+      return {
+        slug,
+        asset: match[1].toLowerCase(),
+        interval,
+        seconds,
+        from: null,
+        to: null,
+      };
+    }
+    const from = Number(match[3]);
+    return {
+      slug,
+      asset: match[1].toLowerCase(),
+      interval,
+      seconds,
+      from,
+      to: from + seconds,
+    };
+  }
+
+  function isMarketLive(windowInfo) {
+    if (!windowInfo?.from || !windowInfo?.to) {
+      // No epoch in URL — treat as live if order book exists.
+      return true;
+    }
+    const now = Date.now() / 1000;
+    return now >= windowInfo.from - 90 && now <= windowInfo.to + 2;
+  }
+
+  function findReactQueryClient() {
+    const rootEl =
+      document.getElementById("__next") ||
+      document.querySelector("#root") ||
+      document.body;
+    const fiberKey = Object.keys(rootEl).find(
+      (key) =>
+        key.startsWith("__reactFiber") || key.startsWith("__reactContainer")
+    );
+    if (!fiberKey) return null;
+    const queue = [rootEl[fiberKey]];
+    const seen = new Set();
+    while (queue.length) {
+      const fiber = queue.shift();
+      if (!fiber || seen.has(fiber)) continue;
+      seen.add(fiber);
+      const props = fiber.memoizedProps;
+      if (props?.client && typeof props.client.getQueryCache === "function") {
+        return props.client;
+      }
+      let st = fiber.memoizedState;
+      while (st) {
+        const v = st.memoizedState;
+        if (v?.getQueryCache) return v;
+        if (v?.client?.getQueryCache) return v.client;
+        st = st.next;
+      }
+      if (fiber.child) queue.push(fiber.child);
+      if (fiber.sibling) queue.push(fiber.sibling);
+      if (seen.size > 12000) break;
+    }
+    return null;
+  }
+
+  function normalizeChanceY(raw) {
+    let y = Number(raw);
+    if (Number.isNaN(y)) return null;
+    if (y >= 0 && y <= 1.5) y *= 100;
+    return Math.max(0, Math.min(100, y));
+  }
+
+  function pointsFromDataEdges(dataEdges) {
+    const byT = new Map();
+    for (const edge of dataEdges || []) {
+      const node = edge?.node;
+      if (!node || node.x == null || node.y == null) continue;
+      const up = normalizeChanceY(node.y);
+      if (up == null) continue;
+      const t = Number(node.x) < 1e12 ? Number(node.x) * 1000 : Number(node.x);
+      byT.set(t, {
+        t,
+        up,
+        down: Math.max(0, Math.min(100, 100 - up)),
+      });
+    }
+    return Array.from(byT.values()).sort((a, b) => a.t - b.t);
+  }
+
+  function meanUp(points) {
+    if (!points?.length) return null;
+    return points.reduce((sum, p) => sum + Number(p.up), 0) / points.length;
+  }
+
+  function invertPoints(points) {
+    return points.map((p) => ({ t: p.t, up: p.down, down: p.up }));
+  }
+
+  function dedupeClosePoints(points) {
+    if (!points?.length) return points || [];
+    const out = [];
+    for (const point of points) {
+      const prev = out[out.length - 1];
+      if (prev && Math.abs(point.t - prev.t) < 500) out[out.length - 1] = point;
+      else out.push(point);
+    }
+    return out;
+  }
+
+  function readResolvedOutcome() {
+    try {
+      for (const el of document.querySelectorAll("div, span, p, h1, h2, h3")) {
+        const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+        const match = text.match(/^Result:\s*(Up|Down)\b/i);
+        if (match) return match[1].toLowerCase();
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  function isUpOutcomeMarket(market) {
+    const title = String(market?.title || "").trim().toLowerCase();
+    if (!title) return null;
+    if (title === "up" || title === "yes") return true;
+    if (title === "down" || title === "no") return false;
+    if (/(^|[\s\-_/])up$/i.test(title) && !/\bdown\b/.test(title)) return true;
+    if (/(^|[\s\-_/])down$/i.test(title) && !/\bup\b/.test(title)) return false;
+    if (/\bup\b/.test(title) && /\bdown\b/.test(title)) return null;
+    if (/\bdown\b/.test(title) || /\bno\b/.test(title)) return false;
+    if (/\bup\b/.test(title) || /\byes\b/.test(title)) return true;
+    return null;
+  }
+
+  function alignPointsWithResult(points) {
+    if (!points?.length) return points;
+    let next = dedupeClosePoints(points);
+    const result = readResolvedOutcome();
+    if (!result) return next;
+    const body =
+      next.length > 8 ? next.slice(0, Math.max(1, next.length - 2)) : next;
+    const bodyAvg = meanUp(body);
+    if (bodyAvg == null) return next;
+    if (result === "down") {
+      if (bodyAvg >= 55) next = invertPoints(next);
+      const tip = next[next.length - 1];
+      if (tip && tip.up >= 55) {
+        next = next.slice(0, -1).concat([{ t: tip.t, up: 0, down: 100 }]);
+      }
+    } else if (result === "up") {
+      if (bodyAvg <= 45) next = invertPoints(next);
+      const tip = next[next.length - 1];
+      if (tip && tip.up <= 45) {
+        next = next.slice(0, -1).concat([{ t: tip.t, up: 100, down: 0 }]);
+      }
+    }
+    return dedupeClosePoints(next);
+  }
+
+  function pickUpMarketCandidate(candidates) {
+    if (!candidates.length) return null;
+    const scored = candidates
+      .map((c) => {
+        const pts = pointsFromDataEdges(c.dataEdges);
+        return {
+          ...c,
+          points: pts,
+          avg: meanUp(pts),
+          last: pts[pts.length - 1]?.up,
+        };
+      })
+      .filter((c) => c.points.length);
+    if (!scored.length) return null;
+    const result = readResolvedOutcome();
+    let pool = scored;
+    if (result === "down") {
+      const lows = scored.filter((c) => (c.avg ?? 50) < 50);
+      if (lows.length) pool = lows;
+    } else if (result === "up") {
+      const highs = scored.filter((c) => (c.avg ?? 50) > 50);
+      if (highs.length) pool = highs;
+    }
+    const titled = pool.filter((c) => c.upLike === true);
+    const use = titled.length ? titled : pool;
+    return use.sort((a, b) => b.points.length - a.points.length)[0];
+  }
+
+  function seriesFromTimeseriesPayload(payload) {
+    const pages = payload?.pages || (payload?.edges ? [payload] : null);
+    if (!pages) return null;
+    const byMarket = new Map();
+    let fallbackIdx = 0;
+    for (const page of pages) {
+      for (const marketEdge of page?.edges || []) {
+        const market = marketEdge?.node?.market;
+        const id = String(
+          market?.id ||
+            market?.databaseId ||
+            market?.title ||
+            marketEdge?.cursor ||
+            `m${fallbackIdx++}`
+        );
+        const dataEdges = marketEdge?.node?.data?.edges || [];
+        if (!dataEdges.length) continue;
+        const existing = byMarket.get(id);
+        if (existing) existing.dataEdges.push(...dataEdges);
+        else {
+          byMarket.set(id, {
+            market,
+            dataEdges: dataEdges.slice(),
+            upLike: isUpOutcomeMarket(market),
+          });
+        }
+      }
+    }
+    const chosen = pickUpMarketCandidate(Array.from(byMarket.values()));
+    if (!chosen) return null;
+    const points = chosen.points || pointsFromDataEdges(chosen.dataEdges);
+    const aligned = alignPointsWithResult(points);
+    return aligned.length ? aligned : null;
+  }
+
+  function readBestTimeseriesFromReactCache(windowInfo) {
+    if (!windowInfo?.from || !windowInfo?.to) return null;
+    try {
+      const client = findReactQueryClient();
+      if (!client) return null;
+      let best = null;
+      for (const query of client.getQueryCache().getAll()) {
+        const key = query.queryKey;
+        if (!Array.isArray(key) || key[0] !== "categoryTimeseries") continue;
+        if (key[1] !== windowInfo.slug) continue;
+        const points = seriesFromTimeseriesPayload(query.state?.data);
+        if (points && points.length > (best?.length || 0)) best = points;
+      }
+      return best;
+    } catch {
+      return null;
+    }
+  }
+
+  function ensurePageBridge() {
+    if (bridgeReady || document.documentElement.dataset.fcnBridge === "1") {
+      bridgeReady = true;
+      return;
+    }
+    if (document.getElementById("fcn-page-bridge")) {
+      bridgeReady = true;
+      document.documentElement.dataset.fcnBridge = "1";
+      return;
+    }
+    const script = document.createElement("script");
+    script.id = "fcn-page-bridge";
+    script.src = chrome.runtime.getURL("page-bridge.js");
+    script.async = false;
+    script.onload = () => {
+      bridgeReady = true;
+      document.documentElement.dataset.fcnBridge = "1";
+    };
+    (document.documentElement || document.head).appendChild(script);
+  }
+
+  function graphqlRequestViaPage(query, variables) {
+    ensurePageBridge();
+    return new Promise((resolve, reject) => {
+      const requestId = `fcn-gql-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2)}`;
+      const onMessage = (event) => {
+        if (event.source !== window) return;
+        const data = event.data;
+        if (
+          !data ||
+          data.source !== "fcn-predict-bridge" ||
+          data.id !== requestId
+        ) {
+          return;
+        }
+        window.removeEventListener("message", onMessage);
+        if (data.ok) resolve(data.result);
+        else reject(new Error(data.error || "graphql bridge error"));
+      };
+      window.addEventListener("message", onMessage);
+      const send = () => {
+        window.postMessage(
+          { source: "fcn-predict-request", id: requestId, query, variables },
+          "*"
+        );
+      };
+      if (bridgeReady || document.documentElement.dataset.fcnBridge === "1") {
+        send();
+      } else {
+        setTimeout(send, 60);
+      }
+      setTimeout(() => {
+        window.removeEventListener("message", onMessage);
+        reject(new Error("graphql bridge timeout"));
+      }, 12000);
+    });
+  }
+
+  function graphqlRequestViaBackground(query, variables) {
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage(
+          { type: "fcn-graphql", query, variables },
+          (response) => {
+            if (chrome.runtime.lastError || !response) {
+              reject(
+                new Error(
+                  chrome.runtime.lastError?.message ||
+                    "background graphql failed"
+                )
+              );
+              return;
+            }
+            if (response.ok) resolve(response.result);
+            else reject(new Error(response.error || "graphql error"));
+          }
+        );
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
+
+  async function graphqlRequest(query, variables) {
+    try {
+      return await graphqlRequestViaPage(query, variables);
+    } catch {
+      return graphqlRequestViaBackground(query, variables);
+    }
+  }
+
+  async function fetchTimeseriesHistory(windowInfo) {
+    if (!windowInfo?.from || !windowInfo?.to) return null;
+
+    // Same shape as Predict's Chance chart infinite query.
+    const officialQuery = `
+      query GetCategoryTimeseries(
+        $categoryId: ID!
+        $filter: TimeseriesFilterInput!
+        $pagination: ForwardPaginationInput
+      ) {
+        category(id: $categoryId) {
+          timeseries(filter: $filter, pagination: $pagination) {
+            pageInfo { hasNextPage startCursor endCursor }
+            edges {
+              cursor
+              node {
+                market { id title status isTradingEnabled decimalPrecision }
+                dataGranularity
+                data {
+                  pageInfo { hasNextPage startCursor endCursor }
+                  edges { node { x y } }
+                }
+              }
+            }
+          }
+        }
+      }
+    `;
+
+    async function pullOfficial(filter) {
+      const byMarket = new Map();
+      let after = null;
+      let fallbackIdx = 0;
+      for (let page = 0; page < 24; page += 1) {
+        const json = await graphqlRequest(officialQuery, {
+          categoryId: windowInfo.slug,
+          filter,
+          pagination: after ? { first: 50, after } : { first: 50 },
+        });
+        if (json?.errors?.length) {
+          throw new Error(json.errors[0]?.message || "timeseries error");
+        }
+        const payload = json?.data?.category?.timeseries;
+        if (!payload?.edges?.length) break;
+        for (const marketEdge of payload.edges) {
+          const market = marketEdge?.node?.market;
+          const id = String(
+            market?.id ||
+              market?.title ||
+              marketEdge?.cursor ||
+              `m${fallbackIdx++}`
+          );
+          const dataEdges = marketEdge?.node?.data?.edges || [];
+          if (!byMarket.has(id)) {
+            byMarket.set(id, {
+              market,
+              dataEdges: [],
+              upLike: isUpOutcomeMarket(market),
+            });
+          }
+          if (dataEdges.length) byMarket.get(id).dataEdges.push(...dataEdges);
+        }
+        if (!payload.pageInfo?.hasNextPage || !payload.pageInfo?.endCursor) break;
+        if (payload.pageInfo.endCursor === after) break;
+        after = payload.pageInfo.endCursor;
+      }
+      const chosen = pickUpMarketCandidate(
+        Array.from(byMarket.values()).filter((c) => c.dataEdges.length)
+      );
+      if (!chosen) return null;
+      const points = chosen.points || pointsFromDataEdges(chosen.dataEdges);
+      return alignPointsWithResult(points);
+    }
+
+    // Exact market window first (dense _1s when retained).
+    let points = null;
+    try {
+      points = await pullOfficial({
+        from: windowInfo.from,
+        to: windowInfo.to,
+      });
+    } catch {
+      points = null;
+    }
+    if ((points?.length || 0) >= 40) return points;
+
+    // Some resolved markets only keep coarse _1m if the filter is wider.
+    try {
+      const pad = Math.max(900, windowInfo.seconds * 3);
+      const coarse = await pullOfficial({
+        from: windowInfo.from - pad,
+        to: windowInfo.to + pad,
+      });
+      if ((coarse?.length || 0) > (points?.length || 0)) {
+        const lo = windowInfo.from * 1000 - 1500;
+        const hi = windowInfo.to * 1000 + 1500;
+        const clipped = coarse.filter((p) => p.t >= lo && p.t <= hi);
+        points = clipped.length ? clipped : coarse;
+      }
+    } catch {
+      // keep exact
+    }
+    return points?.length ? points : null;
+  }
+
+  function replaceHistory(points, source, windowInfo) {
+    const key = marketKey();
+    let next = dedupeClosePoints(points || []);
+    if (windowInfo?.to != null) {
+      const endMs = windowInfo.to * 1000 + 1500;
+      next = next.filter((p) => p.t <= endMs);
+    }
+    const live = isMarketLive(windowInfo);
+    if (live) {
+      const existing = histories.get(key) || [];
+      const lastSeededT = next.length ? next[next.length - 1].t : 0;
+      const liveTail = existing.filter(
+        (p) => p.t > lastSeededT + 50 && p.t <= Date.now() + 500
+      );
+      next = next.concat(liveTail);
+    }
+    const merged = next.slice(-MAX_POINTS);
+    histories.set(key, merged);
+    historyMeta.set(key, {
+      source,
+      loadedAt: Date.now(),
+      complete: true,
+      sparse: merged.length > 0 && merged.length < 40,
+    });
+    const last = merged[merged.length - 1];
+    if (last) {
+      latestAsks = { up: last.up, down: last.down, source };
+      viewEndMs = last.t;
+      if (live) {
+        followLive = true;
+        viewSpanMs = 60000;
+      } else {
+        followLive = false;
+        const spanMs = Math.max(last.t - merged[0].t, 60000);
+        viewSpanMs = Math.max(MIN_SPAN_MS, Math.min(MAX_SPAN_MS, spanMs));
+      }
+    }
+  }
+
+  async function ensureTradeHistoryLoaded() {
+    const windowInfo = parseMarketWindow();
+    if (!windowInfo?.from) return false;
+    const key = marketKey();
+    const meta = historyMeta.get(key);
+    const have = histories.get(key)?.length || 0;
+    const retrySparse = sparseRetryDue(meta);
+
+    if (
+      (meta?.source === "history" || meta?.source === "cache") &&
+      meta?.complete &&
+      have >= 2 &&
+      !retrySparse
+    ) {
+      return true;
+    }
+    if (
+      (meta?.source === "history" || meta?.source === "cache") &&
+      !retrySparse
+    ) {
+      historyMeta.delete(key);
+      histories.set(key, []);
+    }
+    if (meta?.source === "empty") {
+      if (Date.now() - (meta.failedAt || 0) < HISTORY_EMPTY_RETRY_MS) {
+        return false;
+      }
+    } else if (
+      meta?.source === "failed" &&
+      Date.now() - (meta.failedAt || 0) < HISTORY_RETRY_MS
+    ) {
+      return false;
+    }
+    if (historyLoadPromise) return historyLoadPromise;
+
+    historyLoadPromise = (async () => {
+      if (retrySparse) {
+        // Mark the attempt now so ticks don't pile up retries.
+        meta.loadedAt = Date.now();
+        meta.retries = (meta.retries || 0) + 1;
+      }
+      if (meta?.source !== "loading" && !retrySparse) {
+        historyMeta.set(key, { source: "loading", loadedAt: Date.now() });
+        if (metaEl) metaEl.textContent = "loading chance history…";
+        if (emptyEl) {
+          emptyEl.hidden = false;
+          emptyEl.textContent = "Loading past UP/DOWN chance history…";
+        }
+      }
+
+      let points = readBestTimeseriesFromReactCache(windowInfo);
+      let source = "cache";
+      for (let i = 0; i < 4 && (points?.length || 0) < 40; i += 1) {
+        await new Promise((r) => setTimeout(r, 300));
+        const again = readBestTimeseriesFromReactCache(windowInfo);
+        if ((again?.length || 0) > (points?.length || 0)) {
+          points = again;
+          source = "cache";
+        }
+      }
+
+      if (!points?.length || points.length < 40) {
+        try {
+          const fetched = await fetchTimeseriesHistory(windowInfo);
+          if (fetched?.length && fetched.length > (points?.length || 0)) {
+            points = fetched;
+            source = "history";
+          }
+        } catch {
+          // keep cache
+        }
+      } else {
+        points = alignPointsWithResult(points);
+      }
+
+      if (retrySparse) {
+        if ((points?.length || 0) > have) {
+          const retries = meta.retries;
+          replaceHistory(points, source, windowInfo);
+          const fresh = historyMeta.get(key);
+          if (fresh) fresh.retries = retries;
+          drawChart();
+        }
+        return true;
+      }
+
+      if (!points?.length) {
+        historyMeta.set(key, {
+          source: "empty",
+          failedAt: Date.now(),
+          complete: true,
+        });
+        if (metaEl) metaEl.textContent = "no chance history retained";
+        if (emptyEl) {
+          emptyEl.hidden = false;
+          emptyEl.textContent =
+            "Predict has no UP/DOWN chance history for this market.";
+        }
+        return false;
+      }
+      replaceHistory(points, source, windowInfo);
+      return true;
+    })()
+      .catch(() => {
+        if (retrySparse) return true;
+        historyMeta.set(key, { source: "failed", failedAt: Date.now() });
+        if (metaEl) metaEl.textContent = "history fetch failed";
+        if (emptyEl) {
+          emptyEl.hidden = false;
+          emptyEl.textContent = "Couldn’t load UP/DOWN history.";
+        }
+        return false;
+      })
+      .finally(() => {
+        historyLoadPromise = null;
+      });
+
+    return historyLoadPromise;
   }
 
   function parsePriceCell(text) {
@@ -194,8 +1362,29 @@
     return { up, down, source: "buttons" };
   }
 
+  // Near resolution one side often has no asks at all (e.g. UP at 99–100¢
+  // shows "No Asks" and the button reads "UP —"). Fill the missing side from
+  // the other (they sum to ~100), then from the other source, then from the
+  // last known value, so the line never drops out.
+  function completeAsks(asks) {
+    if (!asks) return null;
+    let { up, down } = asks;
+    if (up == null || down == null) {
+      const other =
+        asks.source === "orderbook" ? readButtonAsks() : readOrderBookAsks();
+      if (up == null && other?.up != null) up = other.up;
+      if (down == null && other?.down != null) down = other.down;
+    }
+    if (up == null && down != null) up = Math.max(0, Math.min(100, 100 - down));
+    if (down == null && up != null) down = Math.max(0, Math.min(100, 100 - up));
+    if (up == null) up = latestAsks.up;
+    if (down == null) down = latestAsks.down;
+    if (up == null && down == null) return null;
+    return { up, down, source: asks.source };
+  }
+
   function readBestAsks() {
-    return readOrderBookAsks() || readButtonAsks();
+    return completeAsks(readOrderBookAsks() || readButtonAsks());
   }
 
   function findInsertTarget() {
@@ -229,10 +1418,18 @@
     root.classList.toggle("fcn-off", !on);
     toggleBtn.textContent = on ? "On" : "Off";
     toggleBtn.setAttribute("aria-pressed", on ? "true" : "false");
-    bodyEl.hidden = !on;
+    bodyEl.hidden = !on || overlayMode;
+    root.classList.toggle("fcn-overlay-mode", overlayMode);
+    if (overlayBtn) {
+      overlayBtn.setAttribute("aria-pressed", overlayMode ? "true" : "false");
+    }
+    if (!on || !overlayMode) removeOverlay();
   }
 
   function teardownPanel() {
+    removeOverlay();
+    latestAxes = null;
+    lastGoodAxes = null;
     if (root && root.parentElement) root.remove();
     root = null;
     svg = null;
@@ -262,10 +1459,13 @@
     root.innerHTML = `
       <div class="fcn-head">
         <div class="fcn-head-left">
-          <p class="fcn-title">Up / Down<span>order book asks</span></p>
+          <p class="fcn-title">Up / Down<span>asks / history</span></p>
           <button type="button" class="fcn-toggle" id="fcn-toggle" aria-pressed="true">On</button>
+          <button type="button" class="fcn-mode-toggle" id="fcn-mode-toggle" aria-pressed="false" title="Draw Up/Down on Predict's price chart">On chart</button>
+          <button type="button" class="fcn-btc-toggle" id="fcn-btc-toggle" aria-pressed="true" title="Show/hide price line">₿ Price</button>
         </div>
         <div class="fcn-odds">
+          <span class="fcn-btc" id="fcn-btc-label">BTC —</span>
           <span class="fcn-up" id="fcn-up-label">UP —</span>
           <span class="fcn-down" id="fcn-down-label">DOWN —</span>
         </div>
@@ -273,14 +1473,21 @@
       <div class="fcn-body" id="fcn-body">
         <div class="fcn-canvas-wrap" id="fcn-canvas-wrap" title="Drag to pan · Scroll to zoom · Double-click for live">
           <svg id="fcn-chart-svg" viewBox="0 0 600 220" preserveAspectRatio="none" aria-hidden="true">
+            <defs><linearGradient id="fcn-up-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${UP_COLOR}" stop-opacity="0.22"></stop><stop offset="100%" stop-color="${UP_COLOR}" stop-opacity="0.02"></stop></linearGradient><clipPath id="fcn-plot-clip"><rect id="fcn-plot-clip-rect" x="0" y="0" width="0" height="0"></rect></clipPath></defs>
             <g id="fcn-grid"></g>
-            <path id="fcn-up-path" fill="none" stroke="#3dd68c" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
-            <path id="fcn-down-path" fill="none" stroke="#f07178" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
-            <circle id="fcn-up-dot" r="4" fill="#3dd68c" vector-effect="non-scaling-stroke"></circle>
-            <circle id="fcn-down-dot" r="4" fill="#f07178" vector-effect="non-scaling-stroke"></circle>
-            <line id="fcn-hover-line" x1="-10" x2="-10" y1="0" y2="0" stroke="rgba(255,255,255,0.35)" stroke-width="1" stroke-dasharray="4 4"></line>
-            <circle id="fcn-hover-up" r="4.5" fill="#3dd68c" stroke="#0b1016" stroke-width="1.5" cx="-10" cy="-10"></circle>
-            <circle id="fcn-hover-down" r="4.5" fill="#f07178" stroke="#0b1016" stroke-width="1.5" cx="-10" cy="-10"></circle>
+            <line id="fcn-btc-target" x1="-10" x2="-10" y1="0" y2="0" stroke="${BTC_COLOR}" stroke-opacity="0.4" stroke-width="1" stroke-dasharray="4 4"></line>
+            <path id="fcn-btc-path" clip-path="url(#fcn-plot-clip)" fill="none" stroke="${BTC_COLOR}" stroke-width="1.2" stroke-opacity="0.85" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
+            <circle id="fcn-btc-dot" r="2.5" fill="${BTC_COLOR}" cx="-10" cy="-10"></circle>
+            <g id="fcn-btc-labels"></g>
+            <path id="fcn-up-area" clip-path="url(#fcn-plot-clip)" fill="url(#fcn-up-grad)" stroke="none"></path>
+            <path id="fcn-up-path" clip-path="url(#fcn-plot-clip)" fill="none" stroke="${UP_COLOR}" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
+            <path id="fcn-down-path" clip-path="url(#fcn-plot-clip)" fill="none" stroke="${DOWN_COLOR}" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
+            <circle id="fcn-up-dot" r="2.5" fill="${UP_COLOR}" vector-effect="non-scaling-stroke"></circle>
+            <circle id="fcn-down-dot" r="2.5" fill="${DOWN_COLOR}" vector-effect="non-scaling-stroke"></circle>
+            <line id="fcn-hover-line" x1="-10" x2="-10" y1="0" y2="0" stroke="rgba(255,255,255,0.28)" stroke-width="1" stroke-dasharray="3 3"></line>
+            <circle id="fcn-hover-up" r="3.5" fill="${UP_COLOR}" stroke="#0b1016" stroke-width="1.2" cx="-10" cy="-10"></circle>
+            <circle id="fcn-hover-down" r="3.5" fill="${DOWN_COLOR}" stroke="#0b1016" stroke-width="1.2" cx="-10" cy="-10"></circle>
+            <circle id="fcn-hover-btc" r="3.5" fill="${BTC_COLOR}" stroke="#0b1016" stroke-width="1.2" cx="-10" cy="-10"></circle>
             <g id="fcn-y-labels"></g>
             <g id="fcn-x-labels"></g>
           </svg>
@@ -288,8 +1495,9 @@
             <div class="fcn-hover-time" id="fcn-hover-time"></div>
             <div class="fcn-hover-up" id="fcn-hover-up-text"></div>
             <div class="fcn-hover-down" id="fcn-hover-down-text"></div>
+            <div class="fcn-hover-btc" id="fcn-hover-btc-text"></div>
           </div>
-          <div class="fcn-empty" id="fcn-empty">Reading order book…</div>
+          <div class="fcn-empty" id="fcn-empty">Loading UP/DOWN…</div>
         </div>
         <div class="fcn-foot">
           <span>Drag to pan · Scroll zoom · Double-click live</span>
@@ -322,6 +1530,30 @@
     resetBtn = root.querySelector("#fcn-reset");
     bodyEl = root.querySelector("#fcn-body");
     wrapEl = root.querySelector("#fcn-canvas-wrap");
+    btcPath = root.querySelector("#fcn-btc-path");
+    btcDot = root.querySelector("#fcn-btc-dot");
+    btcTargetLine = root.querySelector("#fcn-btc-target");
+    btcLabelsEl = root.querySelector("#fcn-btc-labels");
+    btcHeadEl = root.querySelector("#fcn-btc-label");
+    btcToggleBtn = root.querySelector("#fcn-btc-toggle");
+    hoverBtcDot = root.querySelector("#fcn-hover-btc");
+
+    overlayBtn = root.querySelector("#fcn-mode-toggle");
+    overlayBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setOverlayMode(!overlayMode);
+    });
+
+    btcToggleBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      btcEnabled = !btcEnabled;
+      chrome.storage.local.set({ [BTC_STORAGE_KEY]: btcEnabled });
+      applyBtcState();
+      drawChart();
+    });
+    applyBtcState();
 
     toggleBtn.addEventListener("click", (event) => {
       event.preventDefault();
@@ -353,14 +1585,27 @@
 
   function dataBounds() {
     const history = getHistory();
-    if (!history.length) {
+    const btcPts = btcEnabled ? getBtcState().points : [];
+    if (!history.length && !btcPts.length) {
       const now = Date.now();
       return { min: now - viewSpanMs, max: now };
     }
-    return {
+    if (!history.length) {
+      return { min: btcPts[0].t, max: btcPts[btcPts.length - 1].t };
+    }
+    const bounds = {
       min: history[0].t,
       max: history[history.length - 1].t,
     };
+    // Let live BTC ticks extend the right edge slightly, but keep the
+    // Up/Down series as the primary time anchor.
+    if (btcPts.length) {
+      const lastBtc = btcPts[btcPts.length - 1].t;
+      if (lastBtc > bounds.max && lastBtc - bounds.max < 5000) {
+        bounds.max = lastBtc;
+      }
+    }
+    return bounds;
   }
 
   function clampView() {
@@ -401,8 +1646,8 @@
         event.stopPropagation();
 
         const rect = wrapEl.getBoundingClientRect();
-        const padL = 10;
-        const padR = 44;
+        const padL = PAD_L;
+        const padR = PAD_R;
         const plotW = Math.max(1, rect.width - padL - padR);
         const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left - padL) / plotW));
 
@@ -443,8 +1688,8 @@
     wrapEl.addEventListener("pointermove", (event) => {
       if (!dragState || event.pointerId !== dragState.pointerId) return;
       const rect = wrapEl.getBoundingClientRect();
-      const padL = 10;
-      const padR = 44;
+      const padL = PAD_L;
+      const padR = PAD_R;
       const plotW = Math.max(1, rect.width - padL - padR);
       const dx = event.clientX - dragState.startX;
       if (Math.abs(dx) > 2) dragState.moved = true;
@@ -500,6 +1745,7 @@
     }
     if (hoverUpDot) hoverUpDot.setAttribute("cx", "-10");
     if (hoverDownDot) hoverDownDot.setAttribute("cx", "-10");
+    if (hoverBtcDot) hoverBtcDot.setAttribute("cx", "-10");
   }
 
   function sampleAtTime(history, timeMs) {
@@ -521,36 +1767,28 @@
   function updateHover(clientX) {
     if (!wrapEl || !chartLayout || !hoverEl || !isEnabled()) return;
     const history = getHistory();
-    if (history.length < 1) {
+    const btcScale = btcEnabled ? chartLayout.btcScale : null;
+    if (history.length < 1 && !btcScale) {
       hideHover();
       return;
     }
 
     const rect = wrapEl.getBoundingClientRect();
-    const {
-      padL,
-      padR,
-      padT,
-      plotW,
-      plotH,
-      width,
-      height,
-      t0,
-      t1,
-      span,
-    } = chartLayout;
+    const { padL, padT, plotW, plotH, width, t0, span } = chartLayout;
     const localX = clientX - rect.left;
     const svgX = (localX / Math.max(1, rect.width)) * width;
     const clampedX = Math.min(padL + plotW, Math.max(padL, svgX));
     const ratio = (clampedX - padL) / Math.max(1, plotW);
     const timeMs = t0 + ratio * span;
-    const point = sampleAtTime(history, timeMs);
-    if (!point) {
+    const point = history.length ? sampleAtTime(history, timeMs) : null;
+    const btcPoint = btcScale ? btcSampleAt(timeMs) : null;
+    const anchorT = point ? point.t : btcPoint ? btcPoint.t : null;
+    if (anchorT == null) {
       hideHover();
       return;
     }
 
-    const x = padL + ((point.t - t0) / span) * plotW;
+    const x = padL + ((anchorT - t0) / span) * plotW;
     if (x < padL - 1 || x > padL + plotW + 1) {
       hideHover();
       return;
@@ -566,29 +1804,48 @@
     hoverLine.setAttribute("y1", String(padT));
     hoverLine.setAttribute("y2", String(padT + plotH));
 
-    if (point.up == null || Number.isNaN(Number(point.up))) {
+    if (!point || point.up == null || Number.isNaN(Number(point.up))) {
       hoverUpDot.setAttribute("cx", "-10");
     } else {
       hoverUpDot.setAttribute("cx", String(x));
       hoverUpDot.setAttribute("cy", String(yAt(point.up)));
     }
-    if (point.down == null || Number.isNaN(Number(point.down))) {
+    if (!point || point.down == null || Number.isNaN(Number(point.down))) {
       hoverDownDot.setAttribute("cx", "-10");
     } else {
       hoverDownDot.setAttribute("cx", String(x));
       hoverDownDot.setAttribute("cy", String(yAt(point.down)));
     }
 
-    const timeText = new Date(point.t).toLocaleTimeString(undefined, {
+    const btcText = hoverEl.querySelector("#fcn-hover-btc-text");
+    if (btcPoint && Math.abs(btcPoint.t - anchorT) < 90000) {
+      const bx = padL + ((btcPoint.t - t0) / span) * plotW;
+      hoverBtcDot.setAttribute("cx", String(bx));
+      hoverBtcDot.setAttribute("cy", String(btcScale.y(btcPoint.p)));
+      const sym = btcScale.label;
+      btcText.textContent =
+        btcScale.target != null
+          ? `${sym} ${fmtUsd(btcPoint.p, 2)} (${fmtDelta(btcPoint.p - btcScale.target)})`
+          : `${sym} ${fmtUsd(btcPoint.p, 2)}`;
+      btcText.hidden = false;
+    } else {
+      hoverBtcDot.setAttribute("cx", "-10");
+      btcText.textContent = "";
+      btcText.hidden = true;
+    }
+
+    const timeText = new Date(anchorT).toLocaleTimeString(undefined, {
       hour: "numeric",
       minute: "2-digit",
       second: "2-digit",
     });
     hoverEl.querySelector("#fcn-hover-time").textContent = timeText;
     hoverEl.querySelector("#fcn-hover-up-text").textContent =
-      point.up == null ? "UP —" : `UP ${Number(point.up).toFixed(1)}¢`;
+      !point || point.up == null ? "UP —" : `UP ${Number(point.up).toFixed(1)}¢`;
     hoverEl.querySelector("#fcn-hover-down-text").textContent =
-      point.down == null ? "DOWN —" : `DOWN ${Number(point.down).toFixed(1)}¢`;
+      !point || point.down == null
+        ? "DOWN —"
+        : `DOWN ${Number(point.down).toFixed(1)}¢`;
 
     const tipWidth = hoverEl.offsetWidth || 120;
     const leftPx = (x / width) * rect.width;
@@ -620,28 +1877,267 @@
     if (!ensurePanel()) return;
     if (!isEnabled()) return;
 
-    const asks = readBestAsks();
+    const windowInfo = parseMarketWindow();
+    const live = isMarketLive(windowInfo);
+    updateBtc(windowInfo, live);
+    const asks = live ? readBestAsks() : null;
     if (asks) latestAsks = asks;
 
+    const key = marketKey();
+    const meta = historyMeta.get(key);
+    const retrySparse = sparseRetryDue(meta);
+    const historyReady =
+      (meta?.source === "history" ||
+        meta?.source === "cache" ||
+        meta?.source === "empty") &&
+      !retrySparse;
+    const history = getHistory();
+    const needsHistory =
+      windowInfo?.from != null &&
+      !historyReady &&
+      (retrySparse || history.length < 5 || (!asks && history.length < 2));
+
+    if (needsHistory) {
+      void ensureTradeHistoryLoaded();
+      if (!asks && getHistory().length < 2 && !live) {
+        drawChart();
+        return;
+      }
+    }
+
+    if (live && asks) {
+      pushPoint(asks.up, asks.down, Date.now());
+      latestAsks = asks;
+    } else if (live && latestAsks.up != null && latestAsks.down != null) {
+      pushPoint(latestAsks.up, latestAsks.down, Date.now());
+    } else {
+      // Past / resolved: never append Date.now() samples.
+      const points = getHistory();
+      const last = points[points.length - 1];
+      if (last) {
+        latestAsks = {
+          up: last.up,
+          down: last.down,
+          source: historyMeta.get(key)?.source || "history",
+        };
+      }
+    }
+
     if (latestAsks.up == null && latestAsks.down == null) {
-      if (metaEl) metaEl.textContent = "no order book asks yet";
+      if (meta?.source === "empty") {
+        if (metaEl) metaEl.textContent = "no chance history retained";
+        if (emptyEl) {
+          emptyEl.hidden = false;
+          emptyEl.textContent =
+            "Predict has no UP/DOWN chance history for this market.";
+        }
+      } else if (meta?.source === "failed") {
+        if (metaEl) metaEl.textContent = "history fetch failed";
+      } else if (meta?.source === "loading") {
+        if (metaEl) metaEl.textContent = "loading chance history…";
+      } else if (metaEl) {
+        metaEl.textContent = live
+          ? "no order book asks yet"
+          : "waiting for chance history…";
+      }
+      drawChart();
       return;
     }
 
-    const now = Date.now();
-    const history = pushPoint(latestAsks.up, latestAsks.down, now);
-
+    const points = getHistory();
     upEl.textContent =
-      latestAsks.up == null ? "UP —" : `UP ${latestAsks.up.toFixed(1)}¢`;
+      latestAsks.up == null
+        ? "UP —"
+        : `UP ${Number(latestAsks.up).toFixed(1)}¢`;
     downEl.textContent =
-      latestAsks.down == null ? "DOWN —" : `DOWN ${latestAsks.down.toFixed(1)}¢`;
-    metaEl.textContent = `${history.length} pts · ${latestAsks.source || "live"}`;
-    if (emptyEl) emptyEl.hidden = history.length > 1;
+      latestAsks.down == null
+        ? "DOWN —"
+        : `DOWN ${Number(latestAsks.down).toFixed(1)}¢`;
+    const source =
+      historyMeta.get(key)?.source || latestAsks.source || (live ? "live" : "history");
+    const sparse = historyMeta.get(key)?.sparse ? " · coarse" : "";
+    metaEl.textContent = `${points.length} pts · ${source}${sparse}${
+      live ? " · live" : ""
+    }`;
+    if (emptyEl) emptyEl.hidden = points.length > 1;
     drawChart();
+  }
+
+  function clearBtcDrawing() {
+    if (btcPath) btcPath.setAttribute("d", "");
+    if (btcDot) btcDot.setAttribute("cx", "-10");
+    if (btcTargetLine) {
+      btcTargetLine.setAttribute("x1", "-10");
+      btcTargetLine.setAttribute("x2", "-10");
+    }
+    if (btcLabelsEl) btcLabelsEl.innerHTML = "";
+  }
+
+  function svgText(parent, x, y, text, opts = {}) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    el.setAttribute("x", String(x));
+    el.setAttribute("y", String(y));
+    el.setAttribute("fill", opts.fill || "rgba(154,163,173,0.95)");
+    el.setAttribute("font-size", String(opts.size || 11));
+    el.setAttribute("font-family", "Segoe UI, system-ui, sans-serif");
+    if (opts.anchor) el.setAttribute("text-anchor", opts.anchor);
+    if (opts.weight) el.setAttribute("font-weight", opts.weight);
+    el.textContent = text;
+    parent.appendChild(el);
+    return el;
+  }
+
+  // Draws the underlying price on its own scale, with the market's target
+  // (strike / open) price pinned to the vertical middle of the chart (50¢).
+  // Above the middle = price above target (Up winning), below = Down winning.
+  function drawBtcOverlay(layout) {
+    const { padL, padT, plotW, plotH, t0, t1, span } = layout;
+    layout.btcScale = null;
+    const windowInfo = parseMarketWindow();
+    const label = (windowInfo?.asset || "btc").toUpperCase();
+    const state = getBtcState();
+    const pts = state.points;
+
+    // Header readout
+    if (btcHeadEl) {
+      const last = pts[pts.length - 1];
+      btcHeadEl.classList.remove("fcn-btc-above", "fcn-btc-below");
+      if (!last) {
+        btcHeadEl.textContent =
+          state.status === "failed" ? `${label} unavailable` : `${label} —`;
+      } else if (state.target != null) {
+        const d = last.p - state.target;
+        btcHeadEl.textContent = `${label} ${fmtUsd(last.p, 2)} · ${fmtDelta(d)}`;
+        btcHeadEl.classList.add(d >= 0 ? "fcn-btc-above" : "fcn-btc-below");
+        btcHeadEl.title = `Target ${fmtUsd(state.target, 2)}`;
+      } else {
+        btcHeadEl.textContent = `${label} ${fmtUsd(last.p, 2)}`;
+      }
+    }
+
+    if (!btcEnabled || pts.length < 2) {
+      clearBtcDrawing();
+      return;
+    }
+
+    const visible = pts.filter((pt) => pt.t >= t0 && pt.t <= t1);
+    if (!visible.length) {
+      clearBtcDrawing();
+      return;
+    }
+
+    const center = state.target != null ? state.target : visible[0].p;
+    let maxDev = 0;
+    for (const pt of visible) {
+      maxDev = Math.max(maxDev, Math.abs(pt.p - center));
+    }
+    // Minimum half-range ≈ 0.02% of price (≈$18 at $90k) so tiny wiggles
+    // don't look like huge swings; 12% headroom at the edges.
+    const range = Math.max(maxDev * 1.12, center * 0.0002);
+    const midY = padT + plotH / 2;
+    const y = (p) => {
+      const v = midY - ((p - center) / range) * (plotH / 2);
+      return Math.max(padT, Math.min(padT + plotH, v));
+    };
+    const x = (t) => padL + ((t - t0) / span) * plotW;
+
+    layout.btcScale = { y, target: state.target, center, range, label };
+
+    // Path: include one point either side of the window; clip handles edges.
+    const parts = [];
+    let started = false;
+    for (let i = 0; i < pts.length; i += 1) {
+      const pt = pts[i];
+      const next = pts[i + 1];
+      if (pt.t < t0 && next && next.t < t0) continue;
+      parts.push(`${started ? "L" : "M"}${x(pt.t).toFixed(1)} ${y(pt.p).toFixed(1)}`);
+      started = true;
+      if (pt.t > t1) break;
+    }
+    btcPath.setAttribute("d", parts.join(" "));
+
+    const head = pts[pts.length - 1];
+    if (head.t >= t0 && head.t <= t1 + 1000) {
+      btcDot.setAttribute("cx", String(x(head.t)));
+      btcDot.setAttribute("cy", String(y(head.p)));
+    } else {
+      btcDot.setAttribute("cx", "-10");
+    }
+
+    // Target line through the middle + scale labels on the left.
+    btcTargetLine.setAttribute("x1", String(padL));
+    btcTargetLine.setAttribute("x2", String(padL + plotW));
+    btcTargetLine.setAttribute("y1", String(midY));
+    btcTargetLine.setAttribute("y2", String(midY));
+
+    btcLabelsEl.innerHTML = "";
+    const tag = state.target != null ? "Target" : "Start";
+    const rx = padL + plotW - 4;
+    svgText(btcLabelsEl, rx, midY - 5, `${tag} ${fmtUsd(center, 2)}`, {
+      fill: BTC_COLOR,
+      size: 10,
+      weight: "600",
+      anchor: "end",
+    });
+    const off = range * 0.75;
+    const yTop = y(center + off);
+    const yBot = y(center - off);
+    svgText(btcLabelsEl, rx, yTop + 4, `${fmtDelta(off)}  ${fmtUsd(center + off)}`, {
+      fill: "rgba(247,165,49,0.6)",
+      size: 9.5,
+      anchor: "end",
+    });
+    svgText(btcLabelsEl, rx, yBot + 4, `${fmtDelta(-off)}  ${fmtUsd(center - off)}`, {
+      fill: "rgba(247,165,49,0.6)",
+      size: 9.5,
+      anchor: "end",
+    });
+  }
+
+  function gridLine(x1, y1, x2, y2) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("x1", String(x1));
+    line.setAttribute("x2", String(x2));
+    line.setAttribute("y1", String(y1));
+    line.setAttribute("y2", String(y2));
+    line.setAttribute("stroke", "rgba(255,255,255,0.06)");
+    line.setAttribute("stroke-width", "1");
+    gridEl.appendChild(line);
+  }
+
+  const TICK_STEPS_MS = [
+    1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000, 600000,
+    900000, 1800000, 3600000,
+  ];
+
+  function niceTimeTicks(t0, t1, plotW) {
+    const target = Math.max(3, Math.min(7, Math.floor(plotW / 140)));
+    const span = t1 - t0;
+    const step =
+      TICK_STEPS_MS.find((s) => span / s <= target) ||
+      TICK_STEPS_MS[TICK_STEPS_MS.length - 1];
+    const ticks = [];
+    for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) ticks.push(t);
+    return ticks;
+  }
+
+  function fmtClock(t) {
+    return new Date(t).toLocaleTimeString(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
   }
 
   function drawChart() {
     if (!svg || !root || !isEnabled()) return;
+    if (overlayMode) {
+      drawOverlay();
+      // Keep the header readouts (BTC price) fresh even with the panel hidden.
+      drawBtcOverlay({ padL: 0, padT: 0, plotW: 1, plotH: 1, t0: 0, t1: 0, span: 1 });
+      return;
+    }
     const wrap = wrapEl || root.querySelector(".fcn-canvas-wrap");
     if (!wrap) return;
 
@@ -649,44 +2145,52 @@
     const height = Math.max(180, wrap.clientHeight || 220);
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
 
-    const padL = 10;
-    const padR = 44;
-    const padT = 12;
-    const padB = 26;
+    const padL = PAD_L;
+    const padR = PAD_R;
+    const padT = 10;
+    const padB = 24;
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
+
+    const clipRect = svg.querySelector("#fcn-plot-clip-rect");
+    if (clipRect) {
+      clipRect.setAttribute("x", String(padL));
+      clipRect.setAttribute("y", String(padT - 4));
+      clipRect.setAttribute("width", String(plotW));
+      clipRect.setAttribute("height", String(plotH + 8));
+    }
 
     gridEl.innerHTML = "";
     yLabelsEl.innerHTML = "";
     xLabelsEl.innerHTML = "";
 
-    for (let pct = 0; pct <= 100; pct += 20) {
+    const border = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    border.setAttribute("x", String(padL));
+    border.setAttribute("y", String(padT));
+    border.setAttribute("width", String(plotW));
+    border.setAttribute("height", String(plotH));
+    border.setAttribute("fill", "none");
+    border.setAttribute("stroke", "rgba(255,255,255,0.10)");
+    border.setAttribute("stroke-width", "1");
+    gridEl.appendChild(border);
+    for (let pct = 0; pct <= 100; pct += 25) {
       const y = padT + plotH * (1 - pct / 100);
-      const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-      line.setAttribute("x1", String(padL));
-      line.setAttribute("x2", String(padL + plotW));
-      line.setAttribute("y1", String(y));
-      line.setAttribute("y2", String(y));
-      line.setAttribute("stroke", "rgba(255,255,255,0.08)");
-      line.setAttribute("stroke-width", "1");
-      gridEl.appendChild(line);
-
-      const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
-      label.setAttribute("x", String(padL + plotW + 6));
-      label.setAttribute("y", String(y + 3));
-      label.setAttribute("fill", "rgba(154,163,173,0.95)");
-      label.setAttribute("font-size", "11");
-      label.setAttribute("font-family", "Segoe UI, system-ui, sans-serif");
-      label.textContent = `${pct}¢`;
-      yLabelsEl.appendChild(label);
+      gridLine(padL, y, padL + plotW, y);
+      svgText(yLabelsEl, padL - 6, y + 3.5, `${pct}¢`, {
+        anchor: "end",
+        size: 10,
+      });
     }
 
     const history = getHistory();
-    if (history.length < 2) {
+    const btcCount = btcEnabled ? getBtcState().points.length : 0;
+    if (history.length < 2 && btcCount < 2) {
       upPath.setAttribute("d", "");
       downPath.setAttribute("d", "");
       upDot.setAttribute("cx", "-10");
       downDot.setAttribute("cx", "-10");
+      drawBtcOverlay({ padL, padT, plotW, plotH, t0: 0, t1: 0, span: 1 });
+      chartLayout = null;
       return;
     }
 
@@ -706,6 +2210,7 @@
       t0,
       t1,
       span,
+      btcScale: null,
     };
 
     if (resetBtn) {
@@ -720,6 +2225,8 @@
       const v = Math.max(0, Math.min(100, Number(cents)));
       return padT + plotH * (1 - v / 100);
     }
+
+    drawBtcOverlay(chartLayout);
 
     function buildPath(getter) {
       const parts = [];
@@ -750,8 +2257,26 @@
       return parts.join(" ");
     }
 
-    upPath.setAttribute("d", buildPath((point) => point.up));
-    downPath.setAttribute("d", buildPath((point) => point.down));
+    const upArea = svg.querySelector("#fcn-up-area");
+    if (history.length >= 2) {
+      const upD = buildPath((point) => point.up);
+      upPath.setAttribute("d", upD);
+      downPath.setAttribute("d", buildPath((point) => point.down));
+      const xs = upD.match(/[ML](-?[\d.]+)/g) || [];
+      if (upArea && xs.length >= 2) {
+        const firstX = xs[0].slice(1);
+        const lastX = xs[xs.length - 1].slice(1);
+        const baseY = (padT + plotH).toFixed(1);
+        upArea.setAttribute(
+          "d",
+          `${upD} L${lastX} ${baseY} L${firstX} ${baseY} Z`
+        );
+      } else if (upArea) upArea.setAttribute("d", "");
+    } else {
+      upPath.setAttribute("d", "");
+      downPath.setAttribute("d", "");
+      if (upArea) upArea.setAttribute("d", "");
+    }
 
     // Head dots always track the latest sample, not the first path vertex.
     const head = history[history.length - 1];
@@ -774,21 +2299,13 @@
       downDot.setAttribute("cx", "-10");
     }
 
-    for (let i = 0; i <= 4; i += 1) {
-      const t = t0 + (span * i) / 4;
-      const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
-      label.setAttribute("x", String(xAt(t)));
-      label.setAttribute("y", String(height - 6));
-      label.setAttribute("text-anchor", "middle");
-      label.setAttribute("fill", "rgba(154,163,173,0.95)");
-      label.setAttribute("font-size", "11");
-      label.setAttribute("font-family", "Segoe UI, system-ui, sans-serif");
-      label.textContent = new Date(t).toLocaleTimeString(undefined, {
-        hour: "numeric",
-        minute: "2-digit",
-        second: "2-digit",
+    for (const t of niceTimeTicks(t0, t1, plotW)) {
+      const x = xAt(t);
+      gridLine(x, padT, x, padT + plotH);
+      svgText(xLabelsEl, x, height - 7, fmtClock(t), {
+        anchor: "middle",
+        size: 10,
       });
-      xLabelsEl.appendChild(label);
     }
   }
 
@@ -799,6 +2316,7 @@
     followLive = true;
     viewSpanMs = 60000;
     dragState = null;
+    historyLoadPromise = null;
     teardownPanel();
     scheduleInject();
   }
@@ -817,7 +2335,10 @@
 
   function start() {
     lastPath = location.pathname;
-    loadEnabled().then(() => scheduleInject());
+    window.addEventListener("message", onAxesMessage);
+    Promise.all([loadEnabled(), loadBtcEnabled(), loadOverlayMode()]).then(() =>
+      scheduleInject()
+    );
 
     if (sampleTimer) clearInterval(sampleTimer);
     sampleTimer = setInterval(tick, SAMPLE_MS);

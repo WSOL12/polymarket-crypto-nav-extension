@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Future Crypto Market Nav",
-  "version": "1.3.9",
+  "version": "1.5.0",
   "description": "Previous/next market nav plus a live UP/DOWN chance chart on predict.fun.",
   "icons": {
     "16": "icons/icon16.png",
@@ -21,13 +21,49 @@
   "background": {
     "service_worker": "background.js"
   },
-  "permissions": ["sidePanel", "tabs", "storage"],
-  "host_permissions": ["https://predict.fun/*"],
+  "permissions": [
+    "sidePanel",
+    "tabs",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://predict.fun/*",
+    "https://graphql.predict.fun/*",
+    "https://data-api.binance.vision/*",
+    "https://api.binance.com/*",
+    "https://api.binance.us/*"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "page-bridge.js"
+      ],
+      "matches": [
+        "https://predict.fun/*"
+      ]
+    }
+  ],
   "content_scripts": [
     {
-      "matches": ["https://predict.fun/*"],
-      "js": ["content-predict.js"],
-      "css": ["content-predict.css"],
+      "matches": [
+        "https://predict.fun/*"
+      ],
+      "js": [
+        "canvas-hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://predict.fun/*"
+      ],
+      "js": [
+        "content-predict.js"
+      ],
+      "css": [
+        "content-predict.css"
+      ],
       "run_at": "document_idle"
     }
   ]

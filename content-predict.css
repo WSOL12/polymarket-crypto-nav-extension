@@ -3,8 +3,8 @@
   --fcn-line: rgba(255, 255, 255, 0.08);
   --fcn-text: #f3f5f7;
   --fcn-muted: #9aa3ad;
-  --fcn-up: #3dd68c;
-  --fcn-down: #f07178;
+  --fcn-up: #26b5a6;
+  --fcn-down: #f0643f;
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
@@ -85,9 +85,10 @@
 
 #fcn-updown-chart .fcn-odds {
   display: flex;
-  gap: 10px;
+  gap: 12px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 #fcn-updown-chart .fcn-up {
@@ -147,8 +148,8 @@
 }
 
 #fcn-updown-chart .fcn-reset.fcn-active {
-  background: rgba(61, 214, 140, 0.18);
-  border-color: rgba(61, 214, 140, 0.45);
+  background: rgba(38, 181, 166, 0.16);
+  border-color: rgba(38, 181, 166, 0.45);
   color: var(--fcn-up);
 }
 
@@ -156,9 +157,9 @@
   position: absolute;
   z-index: 3;
   min-width: 108px;
-  padding: 8px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 10px;
+  padding: 6px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 8px;
   background: rgba(12, 16, 22, 0.92);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   pointer-events: none;
@@ -177,8 +178,8 @@
 
 #fcn-updown-chart .fcn-hover-up,
 #fcn-updown-chart .fcn-hover-down {
-  font-size: 12px;
-  font-weight: 700;
+  font-size: 11.5px;
+  font-weight: 600;
   line-height: 1.35;
 }
 
@@ -203,4 +204,100 @@
 
 #fcn-updown-chart .fcn-empty[hidden] {
   display: none;
+}
+
+/* ---- Underlying price (BTC) overlay ---- */
+#fcn-updown-chart {
+  --fcn-btc: #f7a531;
+}
+
+#fcn-updown-chart .fcn-btc-toggle {
+  appearance: none;
+  border: 1px solid rgba(247, 165, 49, 0.35);
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fcn-muted);
+  font: 700 12px/1 "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+}
+
+#fcn-updown-chart .fcn-btc-toggle[aria-pressed="true"] {
+  background: rgba(247, 165, 49, 0.18);
+  border-color: rgba(247, 165, 49, 0.6);
+  color: var(--fcn-btc);
+}
+
+#fcn-updown-chart.fcn-off .fcn-btc-toggle {
+  display: none;
+}
+
+#fcn-updown-chart .fcn-btc {
+  color: var(--fcn-btc);
+  font-weight: 600;
+}
+
+#fcn-updown-chart .fcn-btc[hidden] {
+  display: none;
+}
+
+#fcn-updown-chart .fcn-btc.fcn-btc-above {
+  color: var(--fcn-btc);
+  text-shadow: 0 0 0 transparent;
+}
+
+#fcn-updown-chart .fcn-btc.fcn-btc-above::after {
+  content: " ▲";
+  color: var(--fcn-up);
+}
+
+#fcn-updown-chart .fcn-btc.fcn-btc-below::after {
+  content: " ▼";
+  color: var(--fcn-down);
+}
+
+#fcn-updown-chart .fcn-hover-btc {
+  color: var(--fcn-btc);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+#fcn-updown-chart .fcn-hover-btc[hidden] {
+  display: none;
+}
+
+/* ---- Overlay mode (Up/Down drawn on Predict's price chart) ---- */
+#fcn-updown-chart .fcn-mode-toggle {
+  appearance: none;
+  border: 1px solid rgba(38, 181, 166, 0.35);
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fcn-muted);
+  font: 700 12px/1 "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+}
+
+#fcn-updown-chart .fcn-mode-toggle[aria-pressed="true"] {
+  background: rgba(38, 181, 166, 0.18);
+  border-color: rgba(38, 181, 166, 0.6);
+  color: var(--fcn-up);
+}
+
+#fcn-updown-chart.fcn-off .fcn-mode-toggle,
+#fcn-updown-chart.fcn-overlay-mode .fcn-btc-toggle {
+  display: none;
+}
+
+#fcn-updown-chart.fcn-overlay-mode .fcn-head {
+  margin-bottom: 0;
+}
+
+svg.fcn-overlay {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  overflow: visible;
+  font-family: "Segoe UI", system-ui, sans-serif;
 }
