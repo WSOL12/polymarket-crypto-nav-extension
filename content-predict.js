@@ -1,7 +1,22 @@
 (() => {
   const ROOT_ID = "fcn-updown-chart";
   const STORAGE_KEY = "fcnUpdownChartEnabled";
-  const MAX_POINTS = 1800;
+  const MAX_POINTS = 4000;
+  // How far before market start to show (Up/Down + BTC).
+  const PRE_START_S = 300;
+  const PRE_STORE_PREFIX = "fcnPre:";
+  const PRE_STORE_INDEX = "fcnPreIndex";
+  const PRE_STORE_MAX_MARKETS = 60;
+  const preApi = new Map(); // key -> coarse pre-start points from Predict
+  const preOwn = new Map(); // key -> pre-start samples we recorded ourselves
+  const preOwnLoaded = new Set();
+  const preOwnDirty = new Set();
+  let preSaveAt = 0;
+  // Real pre-start trades from Predict's trade feed (matchEventLog).
+  const PRE_TRADES_PREFIX = "fcnPreTrades:";
+  const TRADE_MIN_USD_TIERS = [20, 100, 500];
+  const preTrades = new Map(); // key -> [{t, up, down}]
+  const preTradesState = new Map(); // key -> "loading" | "done"
   const SAMPLE_MS = 200;
   const MIN_SPAN_MS = 5000;
   const MAX_SPAN_MS = 30 * 60 * 1000;
@@ -394,6 +409,11 @@
     labels.innerHTML = "";
     const addText = (x, y, text, fill, anchor) =>
       svgText(labels, x, y, text, { fill, size: 9.5, anchor, weight: "600" });
+    const ovWin = parseMarketWindow();
+    if (ovWin?.from) {
+      const sxp = xAt(ovWin.from * 1000);
+      if (sxp >= 0 && sxp <= right) startMarker(labels, sxp, top, bottom);
+    }
     const sx = right - 3;
     addText(sx, yAt(100) + 10, "100¢", "rgba(154,163,173,0.55)", "end");
     addText(sx, yAt(50) - 3, "50¢", "rgba(154,163,173,0.55)", "end");
@@ -489,7 +509,7 @@
     let startMs;
     let endMs;
     if (windowInfo?.from) {
-      startMs = windowInfo.from * 1000;
+      startMs = (windowInfo.from - PRE_START_S) * 1000;
       endMs = Math.min(windowInfo.to * 1000 + 2000, now);
     } else {
       startMs = now - 5 * 60 * 1000;
@@ -674,7 +694,7 @@
       return true;
     }
     const now = Date.now() / 1000;
-    return now >= windowInfo.from - 90 && now <= windowInfo.to + 2;
+    return now >= windowInfo.from - PRE_START_S && now <= windowInfo.to + 2;
   }
 
   function findReactQueryClient() {
@@ -1010,7 +1030,7 @@
       }
     `;
 
-    async function pullOfficial(filter) {
+    async function pullOfficial(filter, raw) {
       const byMarket = new Map();
       let after = null;
       let fallbackIdx = 0;
@@ -1052,7 +1072,27 @@
       );
       if (!chosen) return null;
       const points = chosen.points || pointsFromDataEdges(chosen.dataEdges);
+      if (raw) return dedupeClosePoints(points);
       return alignPointsWithResult(points);
+    }
+
+    // Pre-start chance (Predict only keeps coarse 1m points before start).
+    try {
+      const pre = await pullOfficial(
+        {
+          from: windowInfo.from - PRE_START_S - 60,
+          to: windowInfo.from - 1,
+        },
+        true
+      );
+      const lo = (windowInfo.from - PRE_START_S) * 1000;
+      const hi = windowInfo.from * 1000;
+      preApi.set(
+        marketKey(),
+        (pre || []).filter((p) => p.t >= lo && p.t < hi)
+      );
+    } catch {
+      // optional
     }
 
     // Exact market window first (dense _1s when retained).
@@ -1086,12 +1126,66 @@
     return points?.length ? points : null;
   }
 
+  function downsample1s(points) {
+    const out = [];
+    for (const p of points) {
+      const last = out[out.length - 1];
+      if (last && Math.floor(last.t / 1000) === Math.floor(p.t / 1000)) {
+        out[out.length - 1] = p;
+      } else out.push(p);
+    }
+    return out;
+  }
+
+  // Swap the pre-start part of a series for the best pre-start data we have:
+  // our own recorded asks if any, else Predict's coarse points.
+  function withPreStart(list, windowInfo, key) {
+    if (!windowInfo?.from) return list;
+    const fromMs = windowInfo.from * 1000;
+    const lo = fromMs - PRE_START_S * 1000;
+    const inWin = list.filter((p) => p.t >= fromMs - 1500);
+    const memOwn = list.filter((p) => p.own && p.t >= lo && p.t < fromMs);
+    const stored = (preOwn.get(key) || []).filter(
+      (p) => p.t >= lo && p.t < fromMs
+    );
+    const own = downsample1s(
+      stored
+        .concat(memOwn)
+        .sort((a, b) => a.t - b.t)
+    );
+    const api = (preApi.get(key) || []).filter(
+      (p) => p.t >= lo && p.t < fromMs
+    );
+    const trades = (preTrades.get(key) || []).filter(
+      (p) => p.t >= lo && p.t < fromMs
+    );
+    let pre;
+    if (own.length >= 3) pre = own;
+    else if (trades.length) {
+      // Predict's flat 50¢ placeholder until the first real trade.
+      pre = api.filter((p) => p.t < trades[0].t).concat(trades);
+    } else pre = api;
+    return dedupeClosePoints(
+      pre.concat(inWin).sort((a, b) => a.t - b.t)
+    );
+  }
+
   function replaceHistory(points, source, windowInfo) {
     const key = marketKey();
     let next = dedupeClosePoints(points || []);
     if (windowInfo?.to != null) {
       const endMs = windowInfo.to * 1000 + 1500;
       next = next.filter((p) => p.t <= endMs);
+    }
+    if (windowInfo?.from) {
+      // Keep our own pre-start samples already in memory.
+      const existingOwn = (histories.get(key) || []).filter((p) => p.own);
+      next = withPreStart(
+        next.concat(existingOwn.filter((p) => p.t < windowInfo.from * 1000)),
+        windowInfo,
+        key
+      );
+      next = next.filter((p) => p.t <= Date.now() + 500);
     }
     const live = isMarketLive(windowInfo);
     if (live) {
@@ -1866,11 +1960,215 @@
       last.down = down;
       return history;
     }
-    history.push({ t: now, up, down });
+    history.push({ t: now, up, down, own: true });
+    const windowInfo = parseMarketWindow();
+    if (windowInfo?.from && now < windowInfo.from * 1000) {
+      const key = marketKey();
+      const list = preOwn.get(key) || [];
+      const lastOwn = list[list.length - 1];
+      if (!lastOwn || Math.floor(lastOwn.t / 1000) !== Math.floor(now / 1000)) {
+        list.push({ t: now, up, down, own: true });
+      } else {
+        lastOwn.up = up;
+        lastOwn.down = down;
+      }
+      preOwn.set(key, list);
+      preOwnDirty.add(key);
+    }
     if (history.length > MAX_POINTS) {
       history.splice(0, history.length - MAX_POINTS);
     }
     return history;
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const MATCH_LOG_QUERY = `
+    query GetMatchEventLog(
+      $filter: MatchEventLogFilterInput
+      $pagination: ForwardPaginationInput
+    ) {
+      matchEventLog(filter: $filter, pagination: $pagination) {
+        pageInfo { hasNextPage endCursor }
+        edges { node { timestamp priceExecuted outcome { index name } } }
+      }
+    }
+  `;
+
+  function tradeToPoint(node) {
+    const t = Date.parse(node?.timestamp);
+    const price = Number(node?.priceExecuted) / 1e16; // wei -> cents
+    if (!Number.isFinite(t) || !Number.isFinite(price)) return null;
+    const name = String(node?.outcome?.name || "").toLowerCase();
+    let isUp = null;
+    if (name === "up" || name === "yes") isUp = true;
+    else if (name === "down" || name === "no") isUp = false;
+    else if (node?.outcome?.index === 1) isUp = true;
+    else if (node?.outcome?.index === 2 || node?.outcome?.index === 0) isUp = false;
+    if (isUp == null) return null;
+    const up = Math.max(0, Math.min(100, isUp ? price : 100 - price));
+    return { t, up, down: 100 - up };
+  }
+
+  // The feed returns newest-first, 150 per page, max 1000 per filter, with no
+  // time filter. Busy markets have >1000 trades after start, so raise the
+  // minimum trade size until the feed reaches back before the start.
+  async function fetchPreStartTrades(windowInfo) {
+    const fromMs = windowInfo.from * 1000;
+    const lo = fromMs - PRE_START_S * 1000;
+    let best = [];
+    for (const minUsd of TRADE_MIN_USD_TIERS) {
+      const pts = [];
+      let after = null;
+      let covered = false;
+      for (let page = 0; page < 7; page += 1) {
+        const json = await graphqlRequest(MATCH_LOG_QUERY, {
+          filter: {
+            categoryId: windowInfo.slug,
+            minValueUsdtWei: `${minUsd}000000000000000000`,
+          },
+          pagination: after ? { first: 150, after } : { first: 150 },
+        });
+        if (json?.errors?.length) {
+          if (/RATE_LIMIT/i.test(json.errors[0]?.message || "")) {
+            throw new Error("rate limited");
+          }
+          break; // e.g. PAGINATION_LIMIT_REACHED
+        }
+        const conn = json?.data?.matchEventLog;
+        const edges = conn?.edges || [];
+        let oldest = Infinity;
+        for (const edge of edges) {
+          const p = tradeToPoint(edge?.node);
+          if (!p) continue;
+          oldest = Math.min(oldest, p.t);
+          if (p.t >= lo && p.t < fromMs) pts.push(p);
+        }
+        if (oldest < lo || !conn?.pageInfo?.hasNextPage || !edges.length) {
+          covered = true;
+          break;
+        }
+        after = conn.pageInfo.endCursor;
+        await sleep(1200);
+      }
+      if (pts.length >= best.length) best = pts;
+      if (covered) break;
+      await sleep(1500);
+    }
+    return dedupeClosePoints(best.sort((a, b) => a.t - b.t));
+  }
+
+  async function ensurePreStartTrades(windowInfo) {
+    const key = marketKey();
+    if (!windowInfo?.from || preTradesState.has(key)) return;
+    if (Date.now() < windowInfo.from * 1000 + 5000) return;
+    if ((preOwn.get(key) || []).length >= 3) return;
+    preTradesState.set(key, "loading");
+    const storeKey = PRE_TRADES_PREFIX + key;
+    try {
+      const stored = await chrome.storage.local.get(storeKey);
+      let pts = Array.isArray(stored[storeKey])
+        ? stored[storeKey].map(([t, up, down]) => ({ t, up, down }))
+        : null;
+      if (!pts) {
+        pts = await fetchPreStartTrades(windowInfo);
+        // Cache (also when empty) so each market is fetched once. Reuse the
+        // pre-start index so old entries get pruned together.
+        await chrome.storage.local.set({
+          [storeKey]: pts.map((p) => [p.t, p.up, p.down]),
+        });
+        const idxObj = await chrome.storage.local.get(PRE_STORE_INDEX);
+        let index = Array.isArray(idxObj[PRE_STORE_INDEX])
+          ? idxObj[PRE_STORE_INDEX]
+          : [];
+        index = index.filter((k) => k !== key).concat([key]);
+        const drop = index.slice(
+          0,
+          Math.max(0, index.length - PRE_STORE_MAX_MARKETS)
+        );
+        await chrome.storage.local.set({
+          [PRE_STORE_INDEX]: index.slice(drop.length),
+        });
+        if (drop.length) {
+          await chrome.storage.local.remove(
+            drop.flatMap((k) => [PRE_STORE_PREFIX + k, PRE_TRADES_PREFIX + k])
+          );
+        }
+      }
+      preTrades.set(key, pts);
+      preTradesState.set(key, "done");
+      if (key === marketKey()) {
+        histories.set(
+          key,
+          withPreStart(histories.get(key) || [], windowInfo, key)
+        );
+        drawChart();
+      }
+    } catch {
+      // Rate limited / network: allow another try in a minute.
+      preTradesState.set(key, "failed");
+      setTimeout(() => {
+        if (preTradesState.get(key) === "failed") preTradesState.delete(key);
+      }, 60000);
+    }
+  }
+
+  async function loadPreOwn(key) {
+    if (preOwnLoaded.has(key)) return;
+    preOwnLoaded.add(key);
+    try {
+      const storeKey = PRE_STORE_PREFIX + key;
+      const stored = await chrome.storage.local.get(storeKey);
+      const pts = Array.isArray(stored[storeKey]) ? stored[storeKey] : [];
+      if (!pts.length) return;
+      const merged = downsample1s(
+        pts
+          .map(([t, up, down]) => ({ t, up, down, own: true }))
+          .concat(preOwn.get(key) || [])
+          .sort((a, b) => a.t - b.t)
+      );
+      preOwn.set(key, merged);
+      if (key === marketKey()) {
+        histories.set(
+          key,
+          withPreStart(histories.get(key) || [], parseMarketWindow(), key)
+        );
+        drawChart();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function savePreOwn() {
+    if (!preOwnDirty.size || Date.now() - preSaveAt < 5000) return;
+    preSaveAt = Date.now();
+    const keys = Array.from(preOwnDirty);
+    preOwnDirty.clear();
+    try {
+      const payload = {};
+      for (const key of keys) {
+        payload[PRE_STORE_PREFIX + key] = downsample1s(preOwn.get(key) || []).map(
+          (p) => [p.t, p.up, p.down]
+        );
+      }
+      const idxObj = await chrome.storage.local.get(PRE_STORE_INDEX);
+      let index = Array.isArray(idxObj[PRE_STORE_INDEX])
+        ? idxObj[PRE_STORE_INDEX]
+        : [];
+      index = index.filter((k) => !keys.includes(k)).concat(keys);
+      const drop = index.slice(0, Math.max(0, index.length - PRE_STORE_MAX_MARKETS));
+      index = index.slice(drop.length);
+      payload[PRE_STORE_INDEX] = index;
+      await chrome.storage.local.set(payload);
+      if (drop.length) {
+        await chrome.storage.local.remove(
+          drop.flatMap((k) => [PRE_STORE_PREFIX + k, PRE_TRADES_PREFIX + k])
+        );
+      }
+    } catch {
+      // ignore
+    }
   }
 
   function tick() {
@@ -1879,12 +2177,22 @@
 
     const windowInfo = parseMarketWindow();
     const live = isMarketLive(windowInfo);
+    if (windowInfo?.from) void loadPreOwn(marketKey());
+    void savePreOwn();
     updateBtc(windowInfo, live);
     const asks = live ? readBestAsks() : null;
     if (asks) latestAsks = asks;
 
     const key = marketKey();
     const meta = historyMeta.get(key);
+    if (
+      windowInfo?.from &&
+      (meta?.source === "history" ||
+        meta?.source === "cache" ||
+        meta?.source === "empty")
+    ) {
+      void ensurePreStartTrades(windowInfo);
+    }
     const retrySparse = sparseRetryDue(meta);
     const historyReady =
       (meta?.source === "history" ||
@@ -2094,6 +2402,23 @@
     });
   }
 
+  function startMarker(parent, x, yTop, yBottom) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("x1", String(x));
+    line.setAttribute("x2", String(x));
+    line.setAttribute("y1", String(yTop));
+    line.setAttribute("y2", String(yBottom));
+    line.setAttribute("stroke", "rgba(255,255,255,0.35)");
+    line.setAttribute("stroke-width", "1");
+    line.setAttribute("stroke-dasharray", "3 3");
+    parent.appendChild(line);
+    svgText(parent, x + 4, yTop + 10, "Start", {
+      fill: "rgba(220,225,232,0.75)",
+      size: 9.5,
+      weight: "600",
+    });
+  }
+
   function gridLine(x1, y1, x2, y2) {
     const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
     line.setAttribute("x1", String(x1));
@@ -2297,6 +2622,14 @@
     } else {
       upDot.setAttribute("cx", "-10");
       downDot.setAttribute("cx", "-10");
+    }
+
+    const win = parseMarketWindow();
+    if (win?.from) {
+      const sxp = xAt(win.from * 1000);
+      if (sxp >= padL && sxp <= padL + plotW) {
+        startMarker(gridEl, sxp, padT, padT + plotH);
+      }
     }
 
     for (const t of niceTimeTicks(t0, t1, plotW)) {
